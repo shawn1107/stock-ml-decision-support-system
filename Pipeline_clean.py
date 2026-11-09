@@ -321,28 +321,6 @@ def main() -> None:
         help="每日 Top N 排序依據，預設 volume（成交量）。",
     )
     parser.add_argument(
-        "--daily-top30-rebalance-frequency",
-        choices=["daily", "monthly"],
-        default="daily",
-        help="Top N 股票池換股頻率；monthly 於每月最後交易日依 trailing 平均排行重選。",
-    )
-    parser.add_argument(
-        "--daily-top30-lookback-days",
-        type=int,
-        default=20,
-        help="monthly 股票池排行使用的 trailing 交易日平均視窗，預設 20。",
-    )
-    parser.add_argument(
-        "--backtest-start-date",
-        default=None,
-        help="Portfolio 績效統計起日 YYYY-MM-DD；指定後覆蓋 Top-N 前兩折 warm-up 起點。",
-    )
-    parser.add_argument(
-        "--backtest-end-date",
-        default=None,
-        help="Portfolio 績效統計迄日 YYYY-MM-DD；用於與其他策略鎖定相同窗口。",
-    )
-    parser.add_argument(
         "--shared-snapshot-cache-dir",
         default=None,
         help="每日 Top N 所需的唯讀全市場日快取目錄。",
@@ -684,8 +662,6 @@ def main() -> None:
             investor_mode=args.investor_mode or False,
             daily_top30_universe=args.daily_top30_universe,
             daily_top30_rank_metric=args.daily_top30_rank_metric,
-            daily_top30_rebalance_frequency=args.daily_top30_rebalance_frequency,
-            daily_top30_lookback_days=args.daily_top30_lookback_days,
             optimize_score_weights=args.optimize_score_weights,
             optimization_tuning_folds=args.optimization_tuning_folds,
             optimization_maxiter=args.optimization_maxiter,
@@ -697,8 +673,6 @@ def main() -> None:
             optimization_entry_threshold_min=args.optimization_entry_threshold_min,
             optimization_entry_threshold_max=args.optimization_entry_threshold_max,
             optimization_evaluation_end_date=args.optimization_evaluation_end_date,
-            backtest_start_date=args.backtest_start_date,
-            backtest_end_date=args.backtest_end_date,
         )
         return
 

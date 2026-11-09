@@ -218,9 +218,10 @@ def build_daily_top_n_membership(
 ) -> pd.DataFrame:
     """Build per-date Top-N membership from information available at that close.
 
-    ``date`` is the selection date.  The caller schedules its resulting signal
-    for the next available open, so the close used for universe selection is
-    never also used as the entry execution price.
+    ``date`` is deliberately the selection date.  The external project's
+    existing engine assumes a same-close fill, so this preserves its execution
+    convention and isolates the universe change for an apples-to-apples test.
+    It must not be represented as a next-open simulation.
     """
     metric = str(rank_metric)
     if metric not in {"turnover", "volume"}:
@@ -260,111 +261,6 @@ def build_daily_top_n_membership(
             f"retry resumes from cache. First errors: {'; '.join(failures[:3])}"
         )
     return pd.concat(frames, ignore_index=True).sort_values(["date", "universe_rank", "symbol"]).reset_index(drop=True)
-
-
-def build_monthly_top_n_membership(
-    trading_dates,
-    top_n: int = 30,
-    rank_metric: str = "turnover",
-    lookback_days: int = 20,
-    sleep_sec: float = 0.8,
-) -> pd.DataFrame:
-    """Build a monthly-rebalanced Top-N universe from trailing market data.
-
-    On each month's final trading day, securities are ranked by the mean
-    ``rank_metric`` observed over the prior ``lookback_days`` trading days.
-    That membership remains eligible from the selection close until the next
-    month-end selection.  The backtest later converts the close signal into a
-    D+1-open order, so the selection has no same-close execution leakage.
-    """
-    metric = str(rank_metric)
-    if metric not in {"turnover", "volume"}:
-        raise ValueError("rank_metric must be 'turnover' or 'volume'")
-    if int(lookback_days) < 1:
-        raise ValueError("lookback_days must be at least 1")
-
-    dates = pd.DatetimeIndex(pd.to_datetime(pd.Series(trading_dates), errors="coerce").dropna())
-    dates = pd.DatetimeIndex(sorted(dates.normalize().unique()))
-    columns = [
-        "date", "symbol", "stock_name", "rank_metric", "rank_value",
-        "universe_rank", "historical_universe_eligible", "selection_date",
-        "rebalance_frequency",
-    ]
-    if not len(dates):
-        return pd.DataFrame(columns=columns)
-
-    frames: list[pd.DataFrame] = []
-    failures: list[str] = []
-    for position, date in enumerate(dates, start=1):
-        cache_hit = snapshot_cache_available(date)
-        try:
-            snapshot = fetch_twse_daily_snapshot(date)
-            ranked = snapshot[["symbol", "stock_name", metric]].copy()
-            ranked[metric] = pd.to_numeric(ranked[metric], errors="coerce")
-            ranked = ranked[ranked[metric] > 0]
-            ranked.insert(0, "date", date)
-            frames.append(ranked)
-        except Exception as exc:
-            failures.append(f"{date.date()}: {exc}")
-        if not cache_hit and sleep_sec > 0:
-            time.sleep(float(sleep_sec))
-        if position % 50 == 0 or position == len(dates):
-            print(f"[MONTHLY-UNIVERSE] progress: {position}/{len(dates)}")
-
-    if failures:
-        raise ValueError(
-            f"monthly Top-{top_n} universe incomplete for {len(failures)} trading days; "
-            f"retry resumes from cache. First errors: {'; '.join(failures[:3])}"
-        )
-
-    panel = pd.concat(frames, ignore_index=True)
-    panel["symbol"] = panel["symbol"].astype(str)
-    panel = panel.sort_values(["symbol", "date"]).reset_index(drop=True)
-    panel["rolling_rank_value"] = panel.groupby("symbol", group_keys=False)[metric].transform(
-        lambda values: values.rolling(int(lookback_days), min_periods=int(lookback_days)).mean()
-    )
-
-    month_end_dates = pd.Series(dates, index=dates).groupby(dates.to_period("M")).max()
-    selections: list[tuple[pd.Timestamp, pd.DataFrame]] = []
-    for selection_date in month_end_dates.tolist():
-        selected = panel.loc[
-            (panel["date"] == selection_date) & panel["rolling_rank_value"].notna(),
-            ["symbol", "stock_name", "rolling_rank_value"],
-        ].copy()
-        selected = selected.sort_values(
-            ["rolling_rank_value", "symbol"], ascending=[False, True]
-        ).head(int(top_n))
-        if len(selected) != int(top_n):
-            raise ValueError(
-                f"{pd.Timestamp(selection_date).date()} expected Top {top_n} with "
-                f"{lookback_days} day history, found {len(selected)}"
-            )
-        selections.append((pd.Timestamp(selection_date), selected.reset_index(drop=True)))
-
-    membership_frames: list[pd.DataFrame] = []
-    for index, (selection_date, selected) in enumerate(selections):
-        next_selection_date = (
-            selections[index + 1][0] if index + 1 < len(selections) else dates[-1] + pd.Timedelta(days=1)
-        )
-        active_dates = dates[(dates >= selection_date) & (dates < next_selection_date)]
-        active = pd.concat(
-            [selected.assign(date=active_date) for active_date in active_dates],
-            ignore_index=True,
-        )
-        active.insert(0, "date", active.pop("date"))
-        active = active.rename(columns={"rolling_rank_value": "rank_value"})
-        active["rank_metric"] = f"{metric}_{int(lookback_days)}d_avg"
-        active["universe_rank"] = list(range(1, len(selected) + 1)) * len(active_dates)
-        active["historical_universe_eligible"] = True
-        active["selection_date"] = selection_date
-        active["rebalance_frequency"] = "monthly"
-        membership_frames.append(active[columns])
-
-    return (
-        pd.concat(membership_frames, ignore_index=True)
-        .sort_values(["date", "universe_rank", "symbol"])
-        .reset_index(drop=True)
-    )
 
 
 def load_daily_snapshot_prices(
