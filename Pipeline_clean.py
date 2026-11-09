@@ -333,6 +333,16 @@ def main() -> None:
         help="monthly 股票池排行使用的 trailing 交易日平均視窗，預設 20。",
     )
     parser.add_argument(
+        "--backtest-start-date",
+        default=None,
+        help="Portfolio 績效統計起日 YYYY-MM-DD；指定後覆蓋 Top-N 前兩折 warm-up 起點。",
+    )
+    parser.add_argument(
+        "--backtest-end-date",
+        default=None,
+        help="Portfolio 績效統計迄日 YYYY-MM-DD；用於與其他策略鎖定相同窗口。",
+    )
+    parser.add_argument(
         "--shared-snapshot-cache-dir",
         default=None,
         help="每日 Top N 所需的唯讀全市場日快取目錄。",
@@ -687,6 +697,8 @@ def main() -> None:
             optimization_entry_threshold_min=args.optimization_entry_threshold_min,
             optimization_entry_threshold_max=args.optimization_entry_threshold_max,
             optimization_evaluation_end_date=args.optimization_evaluation_end_date,
+            backtest_start_date=args.backtest_start_date,
+            backtest_end_date=args.backtest_end_date,
         )
         return
 

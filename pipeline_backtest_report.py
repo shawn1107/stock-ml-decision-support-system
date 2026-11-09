@@ -991,6 +991,8 @@ def _run_daily_top_n_portfolio_backtest(
     rank_metric: str,
     universe_label: str,
     investor_mode: bool,
+    backtest_start_date: Optional[str] = None,
+    backtest_end_date: Optional[str] = None,
 ) -> None:
     """Run the portfolio directly from the point-in-time daily universe.
 
@@ -1010,17 +1012,36 @@ def _run_daily_top_n_portfolio_backtest(
         print("每日 Top-N 沒有有效的 OOS 模型預測列，無法執行 Portfolio 回測。")
         return
 
-    cutoff_date = _symbol_eligibility_cutoff_date(prediction_rows, config)
     portfolio_rows = oos_df.copy()
     portfolio_rows["date"] = pd.to_datetime(portfolio_rows["date"], errors="coerce")
-    if cutoff_date is not None:
-        portfolio_rows = portfolio_rows[
-            portfolio_rows["date"] > pd.Timestamp(cutoff_date)
-        ].copy()
+    if backtest_start_date or backtest_end_date:
+        start = pd.Timestamp(backtest_start_date).normalize() if backtest_start_date else None
+        end = pd.Timestamp(backtest_end_date).normalize() if backtest_end_date else None
+        if start is not None and end is not None and start > end:
+            raise ValueError("backtest_start_date must not be later than backtest_end_date")
+        if start is not None:
+            portfolio_rows = portfolio_rows[portfolio_rows["date"] >= start].copy()
+        if end is not None:
+            portfolio_rows = portfolio_rows[portfolio_rows["date"] <= end].copy()
         print(
-            "每日 Top-N 正式 Portfolio 回測排除前兩折 warm-up 期，"
-            f"績效自 {pd.Timestamp(cutoff_date).date()} 之後開始計算。"
+            "Top-N Portfolio 使用明確指定的可比較績效期間："
+            f"{start.date() if start is not None else 'OOS 起點'} ~ "
+            f"{end.date() if end is not None else 'OOS 終點'}。"
         )
+    else:
+        cutoff_date = _symbol_eligibility_cutoff_date(prediction_rows, config)
+        if cutoff_date is not None:
+            portfolio_rows = portfolio_rows[
+                portfolio_rows["date"] > pd.Timestamp(cutoff_date)
+            ].copy()
+            print(
+                "每日 Top-N 正式 Portfolio 回測排除前兩折 warm-up 期，"
+                f"績效自 {pd.Timestamp(cutoff_date).date()} 之後開始計算。"
+            )
+
+    if portfolio_rows.empty:
+        print("指定的 Top-N Portfolio 績效期間沒有可用 OOS 訊號。")
+        return
 
     symbols = sorted(portfolio_rows["symbol"].dropna().astype(str).unique().tolist())
     all_stock_signals = {
@@ -1478,6 +1499,8 @@ def run_backtest_mode(
     optimization_entry_threshold_min: float = 0.50,
     optimization_entry_threshold_max: float = 0.80,
     optimization_evaluation_end_date: Optional[str] = None,
+    backtest_start_date: Optional[str] = None,
+    backtest_end_date: Optional[str] = None,
 ) -> None:
     """
     Top-level coordinator for Mode 3 backtest analysis.
@@ -1795,6 +1818,8 @@ def run_backtest_mode(
                 rank_metric=daily_top30_rank_metric,
                 universe_label=universe_label,
                 investor_mode=investor_mode,
+                backtest_start_date=backtest_start_date,
+                backtest_end_date=backtest_end_date,
             )
             return
 
