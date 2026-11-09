@@ -10,6 +10,7 @@ from pipeline_backtest_engine import *
 from pipeline_historical_universe import (
     append_unscored_execution_rows,
     build_daily_top_n_membership,
+    build_monthly_top_n_membership,
     load_daily_snapshot_prices,
     schedule_oos_signals_for_next_open,
 )
@@ -25,6 +26,8 @@ def _daily_top_n_oos_cache_path(
     top_n: int,
     rank_metric: str,
     end_date: pd.Timestamp,
+    rebalance_frequency: str = "daily",
+    rebalance_lookback_days: int = 20,
 ) -> Path:
     """Return a configuration-specific OOS cache path for score optimization."""
     settings = {
@@ -39,6 +42,11 @@ def _daily_top_n_oos_cache_path(
         "model_profile": str(config.model_profile),
         "target_col": str(config.target_col),
     }
+    # Keep existing daily cache keys stable. Monthly OOS must never reuse a
+    # daily-universe cache with an otherwise identical model configuration.
+    if rebalance_frequency != "daily":
+        settings["rebalance_frequency"] = str(rebalance_frequency)
+        settings["rebalance_lookback_days"] = int(rebalance_lookback_days)
     fingerprint = hashlib.sha256(
         json.dumps(settings, sort_keys=True).encode("utf-8")
     ).hexdigest()[:16]
@@ -981,6 +989,7 @@ def _run_daily_top_n_portfolio_backtest(
     config: PipelineConfig,
     top_n: int,
     rank_metric: str,
+    universe_label: str,
     investor_mode: bool,
 ) -> None:
     """Run the portfolio directly from the point-in-time daily universe.
@@ -1019,7 +1028,7 @@ def _run_daily_top_n_portfolio_backtest(
         for symbol in symbols
     }
     print(
-        f"Step 3/3: 以每日 {rank_metric} Top {top_n} 的 OOS 訊號執行 Portfolio 回測"
+        f"Step 3/3: 以{universe_label}的 OOS 訊號執行 Portfolio 回測"
         f"（期間聯集 {len(symbols)} 檔；不使用事後靜態股票白名單）。"
     )
 
@@ -1456,6 +1465,8 @@ def run_backtest_mode(
     investor_mode: bool = False,
     daily_top30_universe: bool = False,
     daily_top30_rank_metric: str = "volume",
+    daily_top30_rebalance_frequency: str = "daily",
+    daily_top30_lookback_days: int = 20,
     optimize_score_weights: bool = False,
     optimization_tuning_folds: int = 8,
     optimization_maxiter: int = 12,
@@ -1492,6 +1503,10 @@ def run_backtest_mode(
             raise ValueError("每日 Top-N 股票池只支援批次 Portfolio 回測，不支援單股模式。")
         if daily_top30_rank_metric not in {"volume", "turnover"}:
             raise ValueError("daily_top30_rank_metric must be 'volume' or 'turnover'")
+        if daily_top30_rebalance_frequency not in {"daily", "monthly"}:
+            raise ValueError("daily_top30_rebalance_frequency must be 'daily' or 'monthly'")
+        if int(daily_top30_lookback_days) < 1:
+            raise ValueError("daily_top30_lookback_days must be at least 1")
         market_df = get_market_index_data(shared_config)
         if market_df.empty or "date" not in market_df.columns:
             raise ValueError("每日 Top-N 股票池需要完整 TAIEX 交易日曆。")
@@ -1499,18 +1514,32 @@ def run_backtest_mode(
         end_date = get_reference_today()
         trading_dates = pd.to_datetime(market_df["date"], errors="coerce")
         trading_dates = trading_dates[trading_dates.between(start_date, end_date)]
-        universe_membership = build_daily_top_n_membership(
-            trading_dates=trading_dates,
-            top_n=top_n,
-            rank_metric=daily_top30_rank_metric,
-            # A zero-delay historical download quickly triggers TWSE's WAF.
-            # Cached dates remain immediate; only missing snapshots are paced.
-            sleep_sec=shared_config.sleep_sec,
-        )
+        if daily_top30_rebalance_frequency == "monthly":
+            universe_membership = build_monthly_top_n_membership(
+                trading_dates=trading_dates,
+                top_n=top_n,
+                rank_metric=daily_top30_rank_metric,
+                lookback_days=daily_top30_lookback_days,
+                sleep_sec=shared_config.sleep_sec,
+            )
+            universe_label = (
+                f"每月最後交易日依最近 {daily_top30_lookback_days} 個交易日平均 "
+                f"{daily_top30_rank_metric} Top {top_n} 股票池"
+            )
+        else:
+            universe_membership = build_daily_top_n_membership(
+                trading_dates=trading_dates,
+                top_n=top_n,
+                rank_metric=daily_top30_rank_metric,
+                # A zero-delay historical download quickly triggers TWSE's WAF.
+                # Cached dates remain immediate; only missing snapshots are paced.
+                sleep_sec=shared_config.sleep_sec,
+            )
+            universe_label = f"每日 {daily_top30_rank_metric} Top {top_n} 股票池"
         symbols = sorted(universe_membership["symbol"].astype(str).unique().tolist())
         stock_list = pd.DataFrame({"symbol": symbols})
         print(
-            f"每日 {daily_top30_rank_metric} Top {top_n} 股票池："
+            f"{universe_label}："
             f"{len(trading_dates)} 個交易日、期間聯集 {len(symbols)} 檔。"
         )
     else:
@@ -1528,6 +1557,8 @@ def run_backtest_mode(
             top_n=top_n,
             rank_metric=daily_top30_rank_metric,
             end_date=end_date,
+            rebalance_frequency=daily_top30_rebalance_frequency,
+            rebalance_lookback_days=daily_top30_lookback_days,
         )
         if oos_cache_path.exists():
             try:
@@ -1762,6 +1793,7 @@ def run_backtest_mode(
                 config=config,
                 top_n=top_n,
                 rank_metric=daily_top30_rank_metric,
+                universe_label=universe_label,
                 investor_mode=investor_mode,
             )
             return
