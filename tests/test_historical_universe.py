@@ -8,6 +8,7 @@ import pandas as pd
 from pipeline_historical_universe import (
     append_unscored_execution_rows,
     build_daily_top_n_membership,
+    build_quarterly_top_n_membership,
     load_shared_market_index,
     schedule_oos_signals_for_next_open,
     set_shared_snapshot_cache_dir,
@@ -43,6 +44,39 @@ class DailyUniverseTests(unittest.TestCase):
         self.assertEqual(by_day[pd.Timestamp("2024-01-02")], ["2317", "2454"])
         self.assertEqual(by_day[pd.Timestamp("2024-01-03")], ["2330", "2454"])
         self.assertTrue(result["historical_universe_eligible"].all())
+
+    @patch("pipeline_historical_universe.fetch_twse_daily_snapshot")
+    @patch("pipeline_historical_universe.snapshot_cache_available", return_value=True)
+    def test_quarterly_membership_remains_until_next_quarter_end(self, _, snapshot_mock):
+        dates = pd.to_datetime([
+            "2024-03-27", "2024-03-28", "2024-04-01", "2024-06-27", "2024-06-28",
+        ])
+
+        def snapshot(a, b, c):
+            return pd.DataFrame({
+                "symbol": ["A", "B", "C"],
+                "stock_name": ["A", "B", "C"],
+                "turnover": [a, b, c],
+                "volume": [a, b, c],
+            })
+
+        snapshot_mock.side_effect = [
+            snapshot(100.0, 90.0, 80.0),
+            snapshot(100.0, 90.0, 80.0),
+            snapshot(10.0, 120.0, 110.0),
+            snapshot(10.0, 120.0, 110.0),
+            snapshot(10.0, 120.0, 110.0),
+        ]
+
+        result = build_quarterly_top_n_membership(
+            dates, top_n=2, rank_metric="turnover", lookback_days=2, sleep_sec=0
+        )
+
+        by_day = result.groupby("date")["symbol"].apply(list).to_dict()
+        self.assertEqual(by_day[pd.Timestamp("2024-03-28")], ["A", "B"])
+        self.assertEqual(by_day[pd.Timestamp("2024-04-01")], ["A", "B"])
+        self.assertEqual(by_day[pd.Timestamp("2024-06-27")], ["A", "B"])
+        self.assertEqual(by_day[pd.Timestamp("2024-06-28")], ["B", "C"])
 
     def test_non_prediction_rows_are_retained_for_exit_prices(self):
         predicted = pd.DataFrame({
