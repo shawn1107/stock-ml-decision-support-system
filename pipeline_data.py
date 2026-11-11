@@ -121,6 +121,7 @@ class PipelineConfig:
     risk_penalty: float = 1.0
     opportunity_threshold: float = 0.05
     target_col: str = "target_score_v2"
+    safety_target_mode: str = "cs_rank"
     feature_set: str = "selected_v2"
     mode: Optional[str] = None
     analysis_mode: Optional[str] = None

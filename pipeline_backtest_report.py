@@ -41,6 +41,7 @@ def _daily_top_n_oos_cache_path(
         "model_type": str(config.model_type),
         "model_profile": str(config.model_profile),
         "target_col": str(config.target_col),
+        "safety_target_mode": str(getattr(config, "safety_target_mode", "cs_rank")),
     }
     if rebalance_frequency != "daily":
         settings["rebalance_frequency"] = str(rebalance_frequency)

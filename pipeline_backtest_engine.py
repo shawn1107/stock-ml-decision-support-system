@@ -289,7 +289,19 @@ def generate_oos_predictions_for_backtest(
     """
     import contextlib, io
 
-    safety_target_col = f"target_safety_{config.horizon}d_cs_rank"
+    safety_target_mode = str(getattr(config, "safety_target_mode", "cs_rank"))
+    if safety_target_mode == "mae_quantile_90":
+        safety_target_col = f"target_mae_next_open_{config.horizon}d"
+        safety_model_type = "hist_gradient_boosting_quantile"
+        print(
+            f"[回測資料生成] safety target：{safety_target_col}；"
+            "HistGradientBoosting 90% quantile risk model。"
+        )
+    elif safety_target_mode == "cs_rank":
+        safety_target_col = f"target_safety_{config.horizon}d_cs_rank"
+        safety_model_type = config.model_type
+    else:
+        raise ValueError("safety_target_mode must be 'cs_rank' or 'mae_quantile_90'")
     return_target_col  = f"target_return_{config.horizon}d_cs_rank"
 
     work = clean_duplicate_columns(df.copy())
@@ -391,7 +403,7 @@ def generate_oos_predictions_for_backtest(
             categorical_features=categorical_features,
             random_state=config.random_state + fold_no,
             model_profile=config.model_profile,
-            model_type=config.model_type,
+            model_type=safety_model_type,
         )
         safety_pipe.fit(X_train, y_safety.iloc[train_idx], model__sample_weight=sample_weight)
 
@@ -405,8 +417,15 @@ def generate_oos_predictions_for_backtest(
         return_pipe.fit(X_train, y_return.iloc[train_idx], model__sample_weight=sample_weight)
 
         fold_df = model_df.iloc[test_idx].copy()
-        fold_df["predicted_score"]        = np.clip(safety_pipe.predict(X_test), 0, 1)
-        fold_df["safety_score"]           = fold_df["predicted_score"]
+        if safety_target_mode == "mae_quantile_90":
+            fold_df["predicted_mae_q90"] = np.clip(safety_pipe.predict(X_test), 0, None)
+            fold_df["safety_score"] = fold_df.groupby("date")["predicted_mae_q90"].transform(
+                percentile_safety_rank
+            )
+            fold_df["predicted_score"] = fold_df["safety_score"]
+        else:
+            fold_df["predicted_score"] = np.clip(safety_pipe.predict(X_test), 0, 1)
+            fold_df["safety_score"] = fold_df["predicted_score"]
         fold_df["return_score"]           = np.clip(return_pipe.predict(X_test), 0, 1)
         fold_df["combined_decision_score"] = (
             0.65 * fold_df["safety_score"] + 0.35 * fold_df["return_score"]

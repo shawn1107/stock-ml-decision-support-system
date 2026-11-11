@@ -246,6 +246,12 @@ def main() -> None:
     parser.add_argument("--display-mode", choices=DISPLAY_MODE_CHOICES, default="presentation")
     parser.add_argument("--target-col", default="target_safety_10d_cs_rank")
     parser.add_argument(
+        "--safety-target-mode",
+        choices=["cs_rank", "mae_quantile_90"],
+        default="cs_rank",
+        help="安全模型 target；mae_quantile_90 以 D+1 開盤後未來十日最大不利幅度訓練 90% 分位數。",
+    )
+    parser.add_argument(
         "--run-profile-experiments",
         action="store_true",
         help="額外執行 Portfolio profile comparison；預設只跑正式主策略",
@@ -629,6 +635,7 @@ def main() -> None:
         risk_penalty=CONFIG.risk_penalty,
         opportunity_threshold=CONFIG.opportunity_threshold,
         target_col=args.target_col,
+        safety_target_mode=args.safety_target_mode,
         feature_set=args.feature_set,
         mode=args.mode,
         model_type=args.model_type,

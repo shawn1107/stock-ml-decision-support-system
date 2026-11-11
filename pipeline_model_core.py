@@ -120,6 +120,21 @@ def add_low_subjective_targets(df: pd.DataFrame, horizon: int = 10) -> pd.DataFr
 
     out[f"target_return_{horizon}d"] = future_return
     out[f"target_downside_risk_{horizon}d"] = downside_risk
+    # This target follows the actual execution convention: signal at D close,
+    # entry at D+1 open, then the lowest low over the next horizon sessions.
+    # It is an absolute adverse-excursion magnitude, not a cross-sectional rank.
+    if "open" in out.columns:
+        if "symbol" in out.columns:
+            next_open = out.groupby("symbol")["open"].shift(-1)
+        else:
+            next_open = out["open"].shift(-1)
+        future_min_low = pd.to_numeric(
+            out.get(f"future_min_low_{horizon}d"), errors="coerce"
+        )
+        next_open = pd.to_numeric(next_open, errors="coerce")
+        out[f"target_mae_next_open_{horizon}d"] = (
+            1 - future_min_low / next_open
+        ).clip(lower=0)
     target_downside_risk_col = f"target_downside_risk_{horizon}d"
     target_abs_drawdown_safety_col = f"target_abs_drawdown_safety_{horizon}d"
     if "symbol" in out.columns:
@@ -1204,6 +1219,18 @@ def build_regression_model(
 
     if model_type == "hist_gradient_boosting":
         return HistGradientBoostingRegressor(
+            max_iter=params["n_estimators"],
+            max_depth=params["max_depth"],
+            min_samples_leaf=params["min_samples_leaf"],
+            learning_rate=0.05 if model_profile == "conservative" else 0.06,
+            l2_regularization=0.1 if model_profile in {"quick", "conservative"} else 0.03,
+            random_state=random_state,
+        )
+
+    if model_type == "hist_gradient_boosting_quantile":
+        return HistGradientBoostingRegressor(
+            loss="quantile",
+            quantile=0.90,
             max_iter=params["n_estimators"],
             max_depth=params["max_depth"],
             min_samples_leaf=params["min_samples_leaf"],

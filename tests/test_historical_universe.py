@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 
 import pandas as pd
 
+from pipeline_model_core import add_risk_reward_target_score
 from pipeline_historical_universe import (
     append_unscored_execution_rows,
     build_daily_top_n_membership,
@@ -139,6 +140,24 @@ class DailyUniverseTests(unittest.TestCase):
         self.assertEqual(float(result.loc[0, "entry_execution_price"]), 105.0)
         self.assertEqual(float(result.loc[0, "close"]), 108.0)
         self.assertEqual(result.loc[0, "entry_execution_timing"], "next_open")
+
+    def test_mae_target_uses_next_open_and_future_low(self):
+        frame = pd.DataFrame({
+            "date": pd.date_range("2024-01-02", periods=4, freq="B"),
+            "symbol": ["A"] * 4,
+            "open": [100.0, 110.0, 108.0, 107.0],
+            "high": [101.0, 112.0, 110.0, 109.0],
+            "low": [99.0, 100.0, 105.0, 106.0],
+            "close": [100.0, 111.0, 107.0, 108.0],
+        })
+
+        result = add_risk_reward_target_score(frame, horizon=2)
+
+        # Signal on Jan 2 enters at Jan 3 open (110); its next two lows are
+        # 100 and 105, so the adverse excursion is (110 - 100) / 110.
+        self.assertAlmostEqual(
+            float(result.loc[0, "target_mae_next_open_2d"]), 10 / 110, places=8
+        )
 
 
 if __name__ == "__main__":
