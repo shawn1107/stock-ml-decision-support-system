@@ -2,6 +2,27 @@ from __future__ import annotations
 
 from pipeline_model_core import *
 
+
+def select_rolling_train_indices(
+    train_idx: np.ndarray,
+    model_dates: pd.Series,
+    test_dates: pd.Series,
+    rolling_train_months: Optional[int],
+) -> np.ndarray:
+    """Keep only the latest complete rolling window from an already-purged fold."""
+    if rolling_train_months is None:
+        return np.asarray(train_idx, dtype=int)
+    if int(rolling_train_months) < 1:
+        raise ValueError("rolling_train_months must be a positive integer or None")
+
+    test_start = pd.to_datetime(test_dates, errors="coerce").min()
+    if pd.isna(test_start):
+        return np.asarray(train_idx, dtype=int)
+    train_dates = pd.to_datetime(model_dates.iloc[train_idx], errors="coerce")
+    cutoff = test_start - pd.DateOffset(months=int(rolling_train_months))
+    return np.asarray(train_idx, dtype=int)[train_dates.ge(cutoff).to_numpy()]
+
+
 def _add_return_20d_score_daily_rank(df: pd.DataFrame) -> pd.DataFrame:
     """Add cross-sectional daily rank for return_20d_score; higher is stronger."""
     out = df.copy()
@@ -279,6 +300,7 @@ def generate_oos_predictions_for_backtest(
     n_splits: int = 12,
     min_train_dates: Optional[int] = None,
     min_train_date_cutoff: Optional[str] = None,
+    rolling_train_months: Optional[int] = None,
 ) -> pd.DataFrame:
     """
     Rolling walk-forward OOS predictions for backtesting.
@@ -387,11 +409,18 @@ def generate_oos_predictions_for_backtest(
 
     oos_frames: list[pd.DataFrame] = []
     for fold_no, (train_idx, test_idx) in enumerate(splits, start=1):
-        X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
-
         test_dates  = pd.to_datetime(model_df.iloc[test_idx]["date"], errors="coerce")
         test_start  = test_dates.min().date() if not test_dates.empty else "N/A"
         test_end    = test_dates.max().date() if not test_dates.empty else "N/A"
+        train_idx = select_rolling_train_indices(
+            train_idx=np.asarray(train_idx, dtype=int),
+            model_dates=model_df["date"],
+            test_dates=test_dates,
+            rolling_train_months=rolling_train_months,
+        )
+        if len(train_idx) == 0:
+            raise ValueError(f"Fold {fold_no} has no training rows after rolling-window selection")
+        X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
 
         train_dates   = pd.to_datetime(model_df.iloc[train_idx]["date"], errors="coerce")
         latest_td     = train_dates.max()
@@ -431,6 +460,12 @@ def generate_oos_predictions_for_backtest(
             0.65 * fold_df["safety_score"] + 0.35 * fold_df["return_score"]
         )
         fold_df["oos_fold"] = fold_no  # 供 filter_suitable_symbols() 取「前兩折（約前六個月）」驗證資料
+        fold_df["train_start_date"] = train_dates.min()
+        fold_df["train_end_date"] = latest_td
+        fold_df["test_start_date"] = test_dates.min()
+        fold_df["test_end_date"] = test_dates.max()
+        fold_df["train_trading_dates"] = int(train_dates.nunique())
+        fold_df["rolling_train_months"] = rolling_train_months
 
         # 額外訓練 20 日 return 輔助模型（return_20d_score），供 Portfolio 加碼/停利/trailing 邏輯使用
         if use_return_20d and feature_cols_20d:
@@ -821,6 +856,7 @@ def run_portfolio_backtest(
     cash: float = initial_capital
     positions: list[dict] = []
     trade_log: list[dict] = []
+    execution_events: list[dict] = []
     equity_rows: list[dict] = []
     entry_counter = 0
     prev_equity = initial_capital
@@ -2113,6 +2149,9 @@ def run_portfolio_backtest(
                     "entry_id":                         entry_counter,
                     "entry_layer_id":                   1,
                     "symbol":                           str(sym),
+                    "entry_signal_date":                pd.to_datetime(
+                        row.get("signal_date"), errors="coerce"
+                    ) if pd.notna(pd.to_datetime(row.get("signal_date"), errors="coerce")) else current_date,
                     "entry_date":                       current_date,
                     "entry_stop_loss_price_original":   stop_loss_price,
                     "actual_stop_loss_price":           stop_loss_price,
@@ -2166,6 +2205,17 @@ def run_portfolio_backtest(
                            entry_price=execution_price, shares=shares, cost=position_value)
 
                 positions.append(pos)
+                execution_events.append({
+                    "date": current_date,
+                    "signal_date": pos["entry_signal_date"],
+                    "trade_id": trade_id,
+                    "symbol": str(sym),
+                    "side": "BUY",
+                    "price": execution_price,
+                    "shares": shares,
+                    "gross_amount": position_value,
+                    "reason": entry_reason,
+                })
                 _bump_entry_diagnostic(daily_entry_diag, "executed_entries")
                 if entry_type == "support_entry":
                     _bump_entry_diagnostic(daily_entry_diag, "executed_by_support_entry")
@@ -2308,6 +2358,25 @@ def run_portfolio_backtest(
     metrics["entry_primary_rejection_counts"] = dict(entry_primary_rejection_counts)
     metrics["primary_rejection_reason"] = dict(entry_primary_rejection_counts)
     metrics["entry_diagnostics_daily"] = pd.DataFrame(entry_diagnostics_daily_rows)
+    exit_events = pd.DataFrame()
+    if not trade_log_df.empty:
+        exit_events = pd.DataFrame({
+            "date": pd.to_datetime(trade_log_df.get("exit_date"), errors="coerce"),
+            "signal_date": pd.to_datetime(trade_log_df.get("entry_signal_date"), errors="coerce"),
+            "trade_id": trade_log_df.get("trade_id"),
+            "symbol": trade_log_df.get("symbol"),
+            "side": "SELL",
+            "price": pd.to_numeric(trade_log_df.get("exit_price"), errors="coerce"),
+            "shares": pd.to_numeric(trade_log_df.get("shares"), errors="coerce"),
+            "gross_amount": pd.to_numeric(trade_log_df.get("shares"), errors="coerce")
+            * pd.to_numeric(trade_log_df.get("exit_price"), errors="coerce"),
+            "reason": trade_log_df.get("exit_reason"),
+        })
+    metrics["execution_events"] = pd.concat(
+        [pd.DataFrame(execution_events), exit_events], ignore_index=True, sort=False
+    )
+    metrics["ending_cash"] = float(cash)
+    metrics["ending_positions"] = [dict(position) for position in positions]
 
     # ── 持倉快照（回測結束時仍未平倉的持倉）─────────────────────────
     if save_snapshot and positions:

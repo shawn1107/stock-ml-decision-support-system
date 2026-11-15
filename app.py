@@ -22,6 +22,7 @@ BASE_DIR = Path(__file__).resolve().parent
 PIPELINE_SCRIPT = BASE_DIR / "Pipeline_clean.py"
 OUTPUT_DIR = BASE_DIR / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
+PAPER_DIR = OUTPUT_DIR / "paper_trading"
 
 
 CORE_MODEL_SETTINGS = {
@@ -616,16 +617,18 @@ def cli_mode_for_analysis(analysis_mode: str) -> str:
         return "single_diagnostic"
     if analysis_mode == "回測分析":
         return "backtest"
+    if analysis_mode == "模擬交易":
+        return "paper"
     return "train"
 
 
 def make_command(analysis_mode: str, market: str, symbol: str, top_n: int) -> list[str]:
     cli_mode = cli_mode_for_analysis(analysis_mode)
     command_symbol = normalize_symbol(symbol) or "2330"
-    if cli_mode == "train":
+    if cli_mode in {"train", "paper"}:
         command_symbol = "ALL"
     command_top_n = 30 if cli_mode == "single_diagnostic" else max(int(top_n), 5)
-    return [
+    command = [
         sys.executable,
         str(PIPELINE_SCRIPT),
         "--mode",
@@ -649,6 +652,19 @@ def make_command(analysis_mode: str, market: str, symbol: str, top_n: int) -> li
         "--target-col",
         CORE_MODEL_SETTINGS["target_col"],
     ]
+    if cli_mode == "paper":
+        command.extend(["--paper-action", "run", "--paper-initial-capital", "1000000"])
+    return command
+
+
+def load_paper_csv(filename: str) -> tuple[Path | None, pd.DataFrame | None, str | None]:
+    path = PAPER_DIR / filename
+    if not path.exists():
+        return None, None, None
+    try:
+        return path, read_csv_safely(path), None
+    except Exception as exc:
+        return path, None, str(exc)
 
 
 def command_text(command: list[str]) -> str:
@@ -1831,7 +1847,7 @@ with st.sidebar:
     st.title("模型執行設定")
     analysis_mode = st.radio(
         label="分析模式",
-        options=["個股深度分析", "多股票排名分析", "回測分析"],
+        options=["個股深度分析", "多股票排名分析", "回測分析", "模擬交易"],
         index=0,
         horizontal=False,
     )
@@ -1843,7 +1859,7 @@ with st.sidebar:
     elif analysis_mode == "多股票排名分析":
         symbol = "ALL"
         top_n = st.number_input(label="Top N", min_value=5, value=30, step=1)
-    else:
+    elif analysis_mode == "回測分析":
         backtest_target = st.radio(
             label="回測對象",
             options=["Top N 股票池", "指定個股"],
@@ -1856,12 +1872,17 @@ with st.sidebar:
         else:
             symbol = "ALL"
             top_n = st.number_input(label="回測 Top N", min_value=5, value=30, step=1)
+    else:
+        symbol = "ALL"
+        top_n = st.number_input(label="模擬交易 Top N", min_value=5, value=30, step=1)
+        st.caption("收盤後凍結 D 日訊號，下一個交易日以實際開盤價模擬成交。")
 
     command = make_command(analysis_mode, market, symbol or "2330", int(top_n))
 
     st.caption(f"目前狀態：{run_status_label()}")
     start_disabled = not PIPELINE_SCRIPT.exists() or st.session_state.model_running
-    if st.button("開始執行模型", type="primary", use_container_width=True, disabled=start_disabled):
+    button_label = "更新今日模擬帳戶" if analysis_mode == "模擬交易" else "開始執行模型"
+    if st.button(button_label, type="primary", use_container_width=True, disabled=start_disabled):
         ok, message = start_model_process(command)
         if ok:
             st.success(message)
@@ -1889,6 +1910,11 @@ trade_path, trade_df, trade_error = load_latest_backtest_trade_log()
 metrics_path, metrics_df, metrics_error = load_latest_portfolio_metrics()
 entry_path, entry_df, entry_error = load_latest_entry_diagnostic()
 sensitivity_path, sensitivity_df, sensitivity_error = load_latest_sensitivity_summary()
+paper_summary_path, paper_summary_df, paper_summary_error = load_paper_csv("daily_summary.csv")
+paper_equity_path, paper_equity_df, paper_equity_error = load_paper_csv("equity.csv")
+paper_holdings_path, paper_holdings_df, paper_holdings_error = load_paper_csv("holdings.csv")
+paper_transactions_path, paper_transactions_df, paper_transactions_error = load_paper_csv("transactions.csv")
+paper_pending_path, paper_pending_df, paper_pending_error = load_paper_csv("pending_candidates.csv")
 
 if st.session_state.model_running:
     st.info("模型正在背景執行中。你可以切換分頁查看目前已存在的圖表與 CSV；需要更新狀態時請按側邊欄的「重新整理狀態」。")
@@ -1907,10 +1933,11 @@ elif st.session_state.last_status == "已停止":
     tab_trades,
     tab_entry,
     tab_validation,
+    tab_paper,
     tab_features,
     tab_logs,
 ) = st.tabs(
-    ["系統總覽", "多股票排名", "個股診斷", "回測績效", "交易明細", "進場診斷", "模型驗證", "特徵解釋", "執行紀錄"]
+    ["系統總覽", "多股票排名", "個股診斷", "回測績效", "交易明細", "進場診斷", "模型驗證", "模擬交易", "特徵解釋", "執行紀錄"]
 )
 
 with tab_overview:
@@ -2336,6 +2363,46 @@ with tab_validation:
             st.dataframe(validation_df, use_container_width=True, hide_index=True, height=420)
         else:
             st.dataframe(validation_metrics, use_container_width=True, hide_index=True)
+
+with tab_paper:
+    st.title("Forward Paper Trading")
+    errors = [error for error in [
+        paper_summary_error,
+        paper_equity_error,
+        paper_holdings_error,
+        paper_transactions_error,
+        paper_pending_error,
+    ] if error]
+    if errors:
+        st.error("Paper trading 資料讀取失敗：" + "；".join(errors))
+    elif paper_summary_df is None or paper_summary_df.empty:
+        st.info("尚未建立模擬帳戶。請在左側選擇「模擬交易」，於收盤後執行一次。")
+    else:
+        summary = paper_summary_df.sort_values("date").copy()
+        latest = summary.iloc[-1]
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("資料日期", str(latest.get("date", "-"))[:10])
+        k2.metric("帳戶總值", f"{float(latest.get('total_equity', 0)):,.0f}")
+        k3.metric("累積報酬", format_pct(latest.get("cumulative_return")))
+        k4.metric("現金", f"{float(latest.get('cash', 0)):,.0f}")
+        k5.metric("持倉數", int(latest.get("num_positions", 0)))
+        if paper_equity_df is not None and not paper_equity_df.empty:
+            curve = paper_equity_df.copy()
+            curve["date"] = pd.to_datetime(curve["date"], errors="coerce")
+            curve["total_equity"] = pd.to_numeric(curve["total_equity"], errors="coerce")
+            figure = px.line(curve.dropna(subset=["date", "total_equity"]), x="date", y="total_equity", title="Paper account equity")
+            safe_plotly_chart(figure, "paper_equity")
+        left, right = st.columns(2)
+        with left:
+            st.markdown("#### 目前持倉")
+            st.dataframe(paper_holdings_df if paper_holdings_df is not None else pd.DataFrame(), use_container_width=True, hide_index=True, height=300)
+        with right:
+            st.markdown("#### 下一開盤候選")
+            st.dataframe(paper_pending_df if paper_pending_df is not None else pd.DataFrame(), use_container_width=True, hide_index=True, height=300)
+        with st.expander("逐筆模擬成交", expanded=False):
+            st.dataframe(paper_transactions_df if paper_transactions_df is not None else pd.DataFrame(), use_container_width=True, hide_index=True, height=300)
+        with st.expander("每日帳戶摘要", expanded=False):
+            st.dataframe(summary, use_container_width=True, hide_index=True, height=250)
 
 with tab_features:
     st.title("特徵解釋與決策依據")

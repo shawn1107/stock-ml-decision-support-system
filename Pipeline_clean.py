@@ -232,7 +232,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(add_help=True)
     parser.add_argument(
         "--mode",
-        choices=["train", "predict", "experiment", "sensitivity", "sensitivity_analysis", "target_compare", "single_diagnostic", "dual_diagnostic", "backtest"],
+        choices=["train", "predict", "experiment", "sensitivity", "sensitivity_analysis", "target_compare", "single_diagnostic", "dual_diagnostic", "backtest", "paper"],
         default="single_diagnostic",
     )
     parser.add_argument("--market", default="TWSE")
@@ -249,7 +249,7 @@ def main() -> None:
         "--safety-target-mode",
         choices=["cs_rank", "mae_quantile_90"],
         default="cs_rank",
-        help="安全模型 target；mae_quantile_90 以 D+1 開盤後未來十日最大不利幅度訓練 90% 分位數。",
+        help="安全模型 target；mae_quantile_90 以 D+1 開盤後未來十日最大不利幅度訓練 90%% 分位數。",
     )
     parser.add_argument(
         "--run-profile-experiments",
@@ -328,15 +328,15 @@ def main() -> None:
     )
     parser.add_argument(
         "--daily-top30-rebalance-frequency",
-        choices=["daily", "quarterly"],
+        choices=["daily", "monthly", "quarterly"],
         default="daily",
-        help="Top N 股票池換股頻率；quarterly 於每季最後交易日依 trailing 平均排行重選。",
+        help="Top N 股票池換股頻率；monthly / quarterly 於期末依 trailing 平均排行重選。",
     )
     parser.add_argument(
         "--daily-top30-lookback-days",
         type=int,
         default=20,
-        help="quarterly 股票池排行使用的 trailing 交易日平均視窗，預設 20。",
+        help="monthly / quarterly 股票池排行使用的 trailing 交易日平均視窗，預設 20。",
     )
     parser.add_argument(
         "--backtest-start-date",
@@ -347,6 +347,23 @@ def main() -> None:
         "--backtest-end-date",
         default=None,
         help="Portfolio 績效統計迄日 YYYY-MM-DD；用於與其他策略鎖定相同窗口。",
+    )
+    parser.add_argument(
+        "--history-start-date",
+        default=None,
+        help="回測可用訓練歷史起日 YYYY-MM-DD；只延長資料，不會自動改變 OOS 起點。",
+    )
+    parser.add_argument(
+        "--oos-start-date",
+        default=None,
+        help="Walk-forward 第一個 OOS 測試日起日 YYYY-MM-DD；固定後可公平比較不同訓練歷史長度。",
+    )
+    parser.add_argument(
+        "--rolling-train-months",
+        type=int,
+        choices=[12, 24, 36],
+        default=None,
+        help="每個 walk-forward fold 僅使用測試期前最近 N 個月訓練；預設 None 為 expanding window。",
     )
     parser.add_argument(
         "--shared-snapshot-cache-dir",
@@ -392,6 +409,32 @@ def main() -> None:
                         help="DE 搜尋的進場門檻下界。")
     parser.add_argument("--optimization-entry-threshold-max", type=float, default=0.80,
                         help="DE 搜尋的進場門檻上界。")
+    parser.add_argument("--paper-action", choices=["init", "run", "status"], default="run")
+    parser.add_argument("--paper-start-date", default=None)
+    parser.add_argument("--paper-initial-capital", type=float, default=1_000_000.0)
+    parser.add_argument(
+        "--paper-top30-rank-metric",
+        choices=["volume", "turnover"],
+        default="volume",
+        help="Paper trading 當日 Top N 股票池排序依據，預設 volume（成交量）。",
+    )
+    parser.add_argument(
+        "--paper-top30-rebalance-frequency",
+        choices=["daily", "quarterly"],
+        default="quarterly",
+        help="Paper trading 股票池換股頻率，預設 quarterly。",
+    )
+    parser.add_argument(
+        "--paper-top30-lookback-days",
+        type=int,
+        default=20,
+        help="季度換股時的成交量 / 成交金額平均回看交易日數，預設 20。",
+    )
+    parser.add_argument(
+        "--paper-replace-date",
+        action="store_true",
+        help="明確重建最新交易日 snapshot；一般每日更新不得使用。",
+    )
     parser.add_argument(
         "--optimization-evaluation-end-date",
         default=None,
@@ -423,9 +466,14 @@ def main() -> None:
     args, _ = parser.parse_known_args()
     set_reproducible_mode(pool_csv=args.pool_csv, as_of=args.as_of)
     set_shared_raw_cache_dir(args.shared_raw_cache_dir)
-    if args.shared_snapshot_cache_dir:
+    shared_snapshot_cache_dir = args.shared_snapshot_cache_dir
+    if shared_snapshot_cache_dir is None and args.shared_raw_cache_dir:
+        inferred_snapshot_dir = Path(args.shared_raw_cache_dir).expanduser() / "twse_daily_market_snapshots"
+        if inferred_snapshot_dir.is_dir():
+            shared_snapshot_cache_dir = str(inferred_snapshot_dir)
+    if shared_snapshot_cache_dir:
         from pipeline_historical_universe import set_shared_snapshot_cache_dir
-        set_shared_snapshot_cache_dir(args.shared_snapshot_cache_dir)
+        set_shared_snapshot_cache_dir(shared_snapshot_cache_dir)
     set_price_adjust(not args.no_price_adjust)
     NAME_SETTINGS["allow_fetch"] = True          # 名稱查不到時可從 FinMind 補齊（可重現模式下不會上網）
     if args.include_otc:
@@ -680,6 +728,22 @@ def main() -> None:
         run_target_score_comparison_experiment(config, input_path)
         return
 
+    if args.mode == "paper":
+        from paper_trading import run_paper_trading
+
+        run_paper_trading(
+            config,
+            action=args.paper_action,
+            start_date=args.paper_start_date,
+            initial_capital=args.paper_initial_capital,
+            top_n=int(args.top_n or 30),
+            rank_metric=args.paper_top30_rank_metric,
+            rebalance_frequency=args.paper_top30_rebalance_frequency,
+            lookback_days=args.paper_top30_lookback_days,
+            replace_date=args.paper_replace_date,
+        )
+        return
+
     if backtest_mode_selected or args.mode == "backtest":
         bt_mode = "single" if backtest_symbol else "multi"
         run_backtest_mode(
@@ -706,6 +770,9 @@ def main() -> None:
             optimization_evaluation_end_date=args.optimization_evaluation_end_date,
             backtest_start_date=args.backtest_start_date,
             backtest_end_date=args.backtest_end_date,
+            rolling_train_months=args.rolling_train_months,
+            history_start_date=args.history_start_date,
+            oos_start_date=args.oos_start_date,
         )
         return
 

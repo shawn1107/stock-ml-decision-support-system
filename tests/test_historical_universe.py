@@ -5,10 +5,12 @@ from tempfile import TemporaryDirectory
 
 import pandas as pd
 
-from pipeline_model_core import add_risk_reward_target_score
+from pipeline_model_core import add_risk_reward_target_score, build_walk_forward_splits_by_date
+from pipeline_backtest_engine import select_rolling_train_indices
 from pipeline_historical_universe import (
     append_unscored_execution_rows,
     build_daily_top_n_membership,
+    build_monthly_top_n_membership,
     build_quarterly_top_n_membership,
     load_shared_market_index,
     schedule_oos_signals_for_next_open,
@@ -17,6 +19,41 @@ from pipeline_historical_universe import (
 
 
 class DailyUniverseTests(unittest.TestCase):
+    def test_extended_training_history_keeps_requested_first_oos_date(self):
+        dates = pd.date_range("2022-06-01", "2025-10-31", freq="B")
+        model_df = pd.DataFrame({"date": dates, "symbol": "A"})
+        oos_start = pd.Timestamp("2024-09-25")
+        initial_train_dates = int((dates < oos_start).sum())
+
+        splits = build_walk_forward_splits_by_date(
+            model_df=model_df,
+            n_splits=12,
+            min_train_dates=initial_train_dates,
+            purge_dates=10,
+        )
+
+        first_train = pd.to_datetime(model_df.iloc[splits[0][0]]["date"])
+        first_test = pd.to_datetime(model_df.iloc[splits[0][1]]["date"])
+        self.assertEqual(first_test.min(), oos_start)
+        self.assertLess(first_train.max(), oos_start)
+        self.assertGreaterEqual(first_train.nunique(), initial_train_dates - 10)
+
+    def test_rolling_window_trims_only_pre_purged_training_rows(self):
+        dates = pd.Series(pd.date_range("2023-01-02", periods=600, freq="B"))
+        train_idx = pd.Series(range(0, 500)).to_numpy()
+        test_dates = dates.iloc[500:520]
+
+        result = select_rolling_train_indices(
+            train_idx=train_idx,
+            model_dates=dates,
+            test_dates=test_dates,
+            rolling_train_months=12,
+        )
+
+        cutoff = test_dates.min() - pd.DateOffset(months=12)
+        self.assertGreater(len(result), 0)
+        self.assertTrue((dates.iloc[result] >= cutoff).all())
+        self.assertEqual(int(result[-1]), 499)
     @patch("pipeline_historical_universe.fetch_twse_daily_snapshot")
     @patch("pipeline_historical_universe.snapshot_cache_available", return_value=True)
     def test_daily_membership_uses_each_date_rank(self, _, snapshot_mock):
@@ -45,6 +82,37 @@ class DailyUniverseTests(unittest.TestCase):
         self.assertEqual(by_day[pd.Timestamp("2024-01-02")], ["2317", "2454"])
         self.assertEqual(by_day[pd.Timestamp("2024-01-03")], ["2330", "2454"])
         self.assertTrue(result["historical_universe_eligible"].all())
+
+    @patch("pipeline_historical_universe.fetch_twse_daily_snapshot")
+    @patch("pipeline_historical_universe.snapshot_cache_available", return_value=True)
+    def test_monthly_membership_holds_previous_month_end_selection(self, _, snapshot_mock):
+        dates = pd.to_datetime(["2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02", "2024-02-05"])
+
+        def snapshot(a, b, c):
+            return pd.DataFrame({"symbol": ["A", "B", "C"], "stock_name": ["A", "B", "C"], "turnover": [a, b, c], "volume": [a, b, c]})
+
+        snapshot_mock.side_effect = [
+            snapshot(100.0, 90.0, 80.0), snapshot(100.0, 90.0, 80.0),
+            snapshot(10.0, 120.0, 110.0), snapshot(10.0, 120.0, 110.0), snapshot(10.0, 120.0, 110.0),
+        ]
+        result = build_monthly_top_n_membership(dates, top_n=2, rank_metric="volume", lookback_days=2, sleep_sec=0)
+        by_day = result.groupby("date")["symbol"].apply(list).to_dict()
+        self.assertEqual(by_day[pd.Timestamp("2024-02-01")], ["A", "B"])
+        self.assertEqual(by_day[pd.Timestamp("2024-02-05")], ["B", "C"])
+
+    @patch("pipeline_historical_universe.fetch_twse_daily_snapshot")
+    @patch("pipeline_historical_universe.snapshot_cache_available", return_value=True)
+    def test_monthly_membership_skips_initial_partial_month(self, _, snapshot_mock):
+        dates = pd.to_datetime(["2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02", "2024-02-05"])
+        snapshot_mock.return_value = pd.DataFrame({
+            "symbol": ["A", "B"], "stock_name": ["A", "B"],
+            "turnover": [100.0, 90.0], "volume": [100.0, 90.0],
+        })
+        result = build_monthly_top_n_membership(
+            dates, top_n=2, rank_metric="volume", lookback_days=3, sleep_sec=0
+        )
+        self.assertNotIn(pd.Timestamp("2024-01-31"), set(result["date"]))
+        self.assertEqual(set(result["date"]), {pd.Timestamp("2024-02-05")})
 
     @patch("pipeline_historical_universe.fetch_twse_daily_snapshot")
     @patch("pipeline_historical_universe.snapshot_cache_available", return_value=True)

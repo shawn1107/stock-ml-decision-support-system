@@ -10,6 +10,7 @@ from pipeline_backtest_engine import *
 from pipeline_historical_universe import (
     append_unscored_execution_rows,
     build_daily_top_n_membership,
+    build_monthly_top_n_membership,
     build_quarterly_top_n_membership,
     load_daily_snapshot_prices,
     schedule_oos_signals_for_next_open,
@@ -17,7 +18,7 @@ from pipeline_historical_universe import (
 from pipeline_weight_optimization import SCORE_COLUMNS, run_score_weight_optimization
 
 
-DAILY_TOP_N_OOS_CACHE_VERSION = 1
+DAILY_TOP_N_OOS_CACHE_VERSION = 2
 
 
 def _daily_top_n_oos_cache_path(
@@ -28,6 +29,9 @@ def _daily_top_n_oos_cache_path(
     end_date: pd.Timestamp,
     rebalance_frequency: str = "daily",
     rebalance_lookback_days: int = 20,
+    rolling_train_months: Optional[int] = None,
+    history_start_date: Optional[str] = None,
+    oos_start_date: Optional[str] = None,
 ) -> Path:
     """Return a configuration-specific OOS cache path for score optimization."""
     settings = {
@@ -42,6 +46,9 @@ def _daily_top_n_oos_cache_path(
         "model_profile": str(config.model_profile),
         "target_col": str(config.target_col),
         "safety_target_mode": str(getattr(config, "safety_target_mode", "cs_rank")),
+        "rolling_train_months": rolling_train_months,
+        "history_start_date": history_start_date,
+        "oos_start_date": oos_start_date,
     }
     if rebalance_frequency != "daily":
         settings["rebalance_frequency"] = str(rebalance_frequency)
@@ -1500,6 +1507,9 @@ def run_backtest_mode(
     optimization_evaluation_end_date: Optional[str] = None,
     backtest_start_date: Optional[str] = None,
     backtest_end_date: Optional[str] = None,
+    rolling_train_months: Optional[int] = None,
+    history_start_date: Optional[str] = None,
+    oos_start_date: Optional[str] = None,
 ) -> None:
     """
     Top-level coordinator for Mode 3 backtest analysis.
@@ -1525,15 +1535,45 @@ def run_backtest_mode(
             raise ValueError("每日 Top-N 股票池只支援批次 Portfolio 回測，不支援單股模式。")
         if daily_top30_rank_metric not in {"volume", "turnover"}:
             raise ValueError("daily_top30_rank_metric must be 'volume' or 'turnover'")
-        if daily_top30_rebalance_frequency not in {"daily", "quarterly"}:
-            raise ValueError("daily_top30_rebalance_frequency must be 'daily' or 'quarterly'")
+        if daily_top30_rebalance_frequency not in {"daily", "monthly", "quarterly"}:
+            raise ValueError("daily_top30_rebalance_frequency must be 'daily', 'monthly', or 'quarterly'")
         if int(daily_top30_lookback_days) < 1:
             raise ValueError("daily_top30_lookback_days must be at least 1")
+        if rolling_train_months is not None and int(rolling_train_months) < 1:
+            raise ValueError("rolling_train_months must be a positive integer or None")
+        default_start_date = get_reference_today() - pd.DateOffset(years=int(shared_config.years))
+        end_date = get_reference_today()
+        if history_start_date is not None:
+            start_date = pd.Timestamp(history_start_date).normalize()
+            if start_date >= end_date:
+                raise ValueError("history_start_date must be earlier than the data reference date")
+        else:
+            start_date = default_start_date
+        required_history_years = int(
+            np.ceil((end_date - start_date).days / 365.25)
+        )
+        if required_history_years > int(shared_config.years):
+            shared_config = replace(shared_config, years=required_history_years)
         market_df = get_market_index_data(shared_config)
         if market_df.empty or "date" not in market_df.columns:
             raise ValueError("每日 Top-N 股票池需要完整 TAIEX 交易日曆。")
-        start_date = get_reference_today() - pd.DateOffset(years=int(shared_config.years))
-        end_date = get_reference_today()
+        if oos_start_date is not None:
+            oos_start = pd.Timestamp(oos_start_date).normalize()
+            if not start_date < oos_start <= end_date:
+                raise ValueError(
+                    "oos_start_date must be after history_start_date and on or before the data reference date"
+                )
+            print(
+                "固定 OOS 起點："
+                f"{oos_start:%Y-%m-%d}；此前資料只用於模型訓練，不納入 OOS 預測。"
+            )
+        else:
+            oos_start = None
+        if history_start_date is not None:
+            print(
+                f"延長訓練歷史起點：{start_date:%Y-%m-%d}"
+                f"（資料讀取窗：{shared_config.years} 年）"
+            )
         trading_dates = pd.to_datetime(market_df["date"], errors="coerce")
         trading_dates = trading_dates[trading_dates.between(start_date, end_date)]
         if daily_top30_rebalance_frequency == "quarterly":
@@ -1546,6 +1586,18 @@ def run_backtest_mode(
             )
             universe_label = (
                 f"每季最後交易日依最近 {daily_top30_lookback_days} 個交易日平均 "
+                f"{daily_top30_rank_metric} Top {top_n} 股票池"
+            )
+        elif daily_top30_rebalance_frequency == "monthly":
+            universe_membership = build_monthly_top_n_membership(
+                trading_dates=trading_dates,
+                top_n=top_n,
+                rank_metric=daily_top30_rank_metric,
+                lookback_days=daily_top30_lookback_days,
+                sleep_sec=shared_config.sleep_sec,
+            )
+            universe_label = (
+                f"每月最後交易日依最近 {daily_top30_lookback_days} 個交易日平均 "
                 f"{daily_top30_rank_metric} Top {top_n} 股票池"
             )
         else:
@@ -1579,6 +1631,9 @@ def run_backtest_mode(
             end_date=end_date,
             rebalance_frequency=daily_top30_rebalance_frequency,
             rebalance_lookback_days=daily_top30_lookback_days,
+            rolling_train_months=rolling_train_months,
+            history_start_date=start_date.strftime("%Y-%m-%d"),
+            oos_start_date=oos_start.strftime("%Y-%m-%d") if oos_start is not None else None,
         )
         if oos_cache_path.exists():
             try:
@@ -1648,7 +1703,25 @@ def run_backtest_mode(
         df=combined_data,
         config=shared_config,
         n_splits=12,
+        min_train_date_cutoff=oos_start.strftime("%Y-%m-%d") if oos_start is not None else None,
+        rolling_train_months=rolling_train_months,
     )
+
+    if not oos_df.empty and "oos_fold" in oos_df.columns:
+        audit_columns = [
+            column for column in [
+                "oos_fold", "train_start_date", "train_end_date",
+                "test_start_date", "test_end_date", "train_trading_dates",
+                "rolling_train_months",
+            ] if column in oos_df.columns
+        ]
+        if audit_columns:
+            fold_audit = oos_df[audit_columns].drop_duplicates().sort_values("oos_fold")
+            audit_path = Path(shared_config.output_dir) / (
+                f"model_fold_audit_{datetime.today():%Y%m%d_%H%M%S}.csv"
+            )
+            fold_audit.to_csv(audit_path, index=False, encoding="utf-8-sig")
+            print(f"模型訓練窗口 audit 已輸出：{audit_path}")
 
     if daily_top30_universe and not oos_df.empty and execution_source is not None:
         # D-close Top-N membership and model scores become executable only at

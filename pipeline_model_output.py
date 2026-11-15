@@ -4493,6 +4493,41 @@ def get_common_model_paths(market: str) -> tuple[Path, Path]:
     )
 
 
+def get_common_model_bundle_path(market: str) -> Path:
+    return MODEL_DIR / f"{market.upper()}_common_model_bundle.joblib"
+
+
+def save_common_model_bundle(
+    safety_model,
+    safety_feature_cols: list[str],
+    return_model,
+    return_feature_cols: list[str],
+    market: str,
+) -> Path:
+    path = get_common_model_bundle_path(market)
+    joblib.dump(
+        {
+            "models": {"safety": safety_model, "return": return_model},
+            "feature_cols": {"safety": safety_feature_cols, "return": return_feature_cols},
+        },
+        path,
+    )
+    return path
+
+
+def load_common_model_bundle(market: str):
+    path = get_common_model_bundle_path(market)
+    if not path.exists():
+        return None
+    bundle = joblib.load(path)
+    required = {"models", "feature_cols"}
+    if not required.issubset(bundle):
+        raise ValueError(f"共同模型封包格式錯誤：{path}")
+    if not {"safety", "return"}.issubset(bundle["models"]):
+        raise ValueError(f"共同模型封包缺少 safety 或 return 模型：{path}")
+    return bundle
+
+
 def save_common_model(model, feature_cols: list[str], market: str) -> tuple[Path, Path]:
     model_path, features_path = get_common_model_paths(market)
     joblib.dump(model, model_path)
@@ -4963,10 +4998,18 @@ def run_common_model_train(
         shared_result["safety_feature_cols"],
         shared_config.market,
     )
+    bundle_path = save_common_model_bundle(
+        shared_result["safety_model"],
+        shared_result["safety_feature_cols"],
+        shared_result["return_model"],
+        shared_result["return_feature_cols"],
+        shared_config.market,
+    )
 
     if not presentation:
         print(f"Saved shared safety common model: {model_path}")
         print(f"Saved shared safety feature list: {features_path}")
+        print(f"Saved shared safety + return model bundle: {bundle_path}")
 
     ranking_csv, ranking_xlsx, combined_csv = save_multi_stock_ranking(
         prediction_results=prediction_results,
