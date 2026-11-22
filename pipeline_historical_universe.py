@@ -269,6 +269,7 @@ def build_quarterly_top_n_membership(
     rank_metric: str = "turnover",
     lookback_days: int = 20,
     sleep_sec: float = 0.8,
+    completed_periods_only: bool = False,
 ) -> pd.DataFrame:
     """Build a quarterly-rebalanced Top-N universe from trailing market data.
 
@@ -325,6 +326,17 @@ def build_quarterly_top_n_membership(
     )
 
     quarter_end_dates = pd.Series(dates, index=dates).groupby(dates.to_period("Q")).max()
+    if completed_periods_only:
+        # Paper replay receives data only through its signal date.  Do not
+        # mistake that arbitrary date for quarter-end; retain the prior
+        # selection until the actual final business day of the quarter.
+        available_through = dates[-1]
+        completed_periods = [
+            period for period in dates.to_period("Q").unique()
+            if period.end_time.normalize() <= available_through
+            or available_through == available_through + pd.offsets.BQuarterEnd(0)
+        ]
+        quarter_end_dates = quarter_end_dates.loc[quarter_end_dates.index.isin(completed_periods)]
     selections: list[tuple[pd.Timestamp, pd.DataFrame]] = []
     for selection_date in quarter_end_dates.tolist():
         selected = panel.loc[
@@ -349,7 +361,7 @@ def build_quarterly_top_n_membership(
 
     if not selections:
         raise ValueError(
-            f"no monthly Top-{top_n} selection has {lookback_days} trading days of history"
+            f"no quarterly Top-{top_n} selection has {lookback_days} trading days of history"
         )
 
     membership_frames: list[pd.DataFrame] = []
@@ -384,6 +396,7 @@ def build_monthly_top_n_membership(
     rank_metric: str = "turnover",
     lookback_days: int = 20,
     sleep_sec: float = 0.8,
+    completed_periods_only: bool = False,
 ) -> pd.DataFrame:
     """Build a monthly-rebalanced Top-N universe from trailing market data."""
     metric = str(rank_metric)
@@ -432,6 +445,16 @@ def build_monthly_top_n_membership(
         lambda values: values.rolling(int(lookback_days), min_periods=int(lookback_days)).mean()
     )
     month_end_dates = pd.Series(dates, index=dates).groupby(dates.to_period("M")).max()
+    if completed_periods_only:
+        # The last observation of a replay is usually mid-month.  Its ranking
+        # is not a month-end selection and must not replace the prior pool.
+        available_through = dates[-1]
+        completed_periods = [
+            period for period in dates.to_period("M").unique()
+            if period.end_time.normalize() <= available_through
+            or available_through == available_through + pd.offsets.BMonthEnd(0)
+        ]
+        month_end_dates = month_end_dates.loc[month_end_dates.index.isin(completed_periods)]
     selections: list[tuple[pd.Timestamp, pd.DataFrame]] = []
     for selection_date in month_end_dates.tolist():
         selected = panel.loc[

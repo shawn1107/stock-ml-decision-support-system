@@ -116,6 +116,44 @@ class DailyUniverseTests(unittest.TestCase):
 
     @patch("pipeline_historical_universe.fetch_twse_daily_snapshot")
     @patch("pipeline_historical_universe.snapshot_cache_available", return_value=True)
+    def test_monthly_replay_keeps_prior_pool_until_actual_month_end(self, _, snapshot_mock):
+        dates = pd.to_datetime([
+            "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02",
+        ])
+
+        def snapshot(a, b):
+            return pd.DataFrame({
+                "symbol": ["A", "B"], "stock_name": ["A", "B"],
+                "turnover": [a, b], "volume": [a, b],
+            })
+
+        # January closes with A as the leader. February observations already
+        # favor B, but a replay ending mid-month must not treat Feb 2 as a
+        # month-end rebalance date.
+        snapshot_mock.side_effect = [
+            snapshot(100.0, 10.0), snapshot(100.0, 10.0),
+            snapshot(10.0, 100.0), snapshot(10.0, 100.0),
+        ]
+        result = build_monthly_top_n_membership(
+            dates,
+            top_n=1,
+            rank_metric="volume",
+            lookback_days=2,
+            sleep_sec=0,
+            completed_periods_only=True,
+        )
+
+        by_day = result.groupby("date")["symbol"].apply(list).to_dict()
+        self.assertEqual(by_day[pd.Timestamp("2024-01-31")], ["A"])
+        self.assertEqual(by_day[pd.Timestamp("2024-02-01")], ["A"])
+        self.assertEqual(by_day[pd.Timestamp("2024-02-02")], ["A"])
+        self.assertEqual(
+            result.loc[result["date"].eq(pd.Timestamp("2024-02-02")), "selection_date"].iloc[0],
+            pd.Timestamp("2024-01-31"),
+        )
+
+    @patch("pipeline_historical_universe.fetch_twse_daily_snapshot")
+    @patch("pipeline_historical_universe.snapshot_cache_available", return_value=True)
     def test_quarterly_membership_remains_until_next_quarter_end(self, _, snapshot_mock):
         dates = pd.to_datetime([
             "2024-03-27", "2024-03-28", "2024-04-01", "2024-06-27", "2024-06-28",

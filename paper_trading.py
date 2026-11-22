@@ -14,8 +14,9 @@ import numpy as np
 import pandas as pd
 
 from pipeline_backtest_engine import run_portfolio_backtest
-from pipeline_data import PipelineConfig, get_market_index_data
+from pipeline_data import RAW_DATA_DIR, PipelineConfig, get_market_index_data, get_reference_today
 from pipeline_historical_universe import (
+    build_monthly_top_n_membership,
     build_quarterly_top_n_membership,
     fetch_twse_daily_snapshot,
     schedule_oos_signals_for_next_open,
@@ -95,6 +96,13 @@ def _read_csv(path: Path) -> pd.DataFrame:
     return frame
 
 
+def _ensure_execution_event_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    """Keep empty execution exports readable by CSV consumers."""
+    if frame.empty and not len(frame.columns):
+        return pd.DataFrame(columns=["date", "symbol", "side", "reason"])
+    return frame
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -112,10 +120,14 @@ def initialize_paper_account(
     rank_metric: str = "volume",
     rebalance_frequency: str = "quarterly",
     lookback_days: int = 20,
+    model_bundle_path: Optional[str] = None,
 ) -> dict[str, Any]:
     paths = _paths(config)
     if paths["account"].exists():
         return json.loads(paths["account"].read_text(encoding="utf-8"))
+    resolved_bundle_path = Path(model_bundle_path).expanduser().resolve() if model_bundle_path else get_common_model_bundle_path(config.market).resolve()
+    if not resolved_bundle_path.exists():
+        raise FileNotFoundError(f"找不到 Paper Trading 模型封包：{resolved_bundle_path}")
     account = {
         "schema_version": PAPER_SCHEMA_VERSION,
         "market": config.market.upper(),
@@ -126,8 +138,10 @@ def initialize_paper_account(
         "rebalance_frequency": str(rebalance_frequency),
         "lookback_days": int(lookback_days),
         "execution_policy": "D close signal, D+1 open execution",
-        "universe_policy": "quarterly Top N at each signal date" if rebalance_frequency == "quarterly" else "daily Top N at each signal date",
+        "universe_policy": f"{rebalance_frequency} Top N at each signal date",
         "decision_settings_at_start": get_final_score_profile_info(),
+        "model_bundle_path": str(resolved_bundle_path),
+        "model_bundle_sha256_at_start": _sha256(resolved_bundle_path),
         "created_at": pd.Timestamp.now().isoformat(),
     }
     _write_json(paths["account"], account)
@@ -165,6 +179,48 @@ def _ensure_signal_date_ready(signal_date: pd.Timestamp, now: Optional[pd.Timest
         raise ValueError(f"{signal_date.date()} 的收盤資料尚未完成，請於台北時間 14:00 後再執行。")
 
 
+def _upsert_snapshot_ohlc(snapshot: pd.DataFrame, symbols: list[str]) -> list[str]:
+    """Fill a stale per-symbol price cache from the authoritative daily snapshot.
+
+    FinMind occasionally publishes an individual symbol one trading day later
+    than TWSE's full daily market table. Paper snapshots must not drop that
+    symbol merely because the secondary source is late. This only adds the
+    same-day OHLCV rows already available in the cached TWSE snapshot.
+    """
+    if snapshot.empty:
+        return []
+    required = ["date", "symbol", "volume", "turnover", "open", "high", "low", "close"]
+    rows = snapshot.loc[snapshot["symbol"].astype(str).isin({str(symbol) for symbol in symbols})].copy()
+    if rows.empty or any(column not in rows for column in required):
+        return []
+    rows = rows[required].copy()
+    rows["date"] = pd.to_datetime(rows["date"], errors="coerce").dt.strftime("%Y-%m-%d")
+    updated: list[str] = []
+    for symbol, row in rows.groupby("symbol", sort=False):
+        path = RAW_DATA_DIR / f"TWSE_{symbol}_raw.csv"
+        if not path.exists():
+            continue
+        cached = pd.read_csv(path)
+        if "date" not in cached:
+            continue
+        incoming = row.drop(columns="symbol").copy()
+        for column in cached.columns:
+            if column not in incoming:
+                incoming[column] = pd.NA
+        incoming = incoming[cached.columns]
+        merged = pd.concat([cached, incoming], ignore_index=True, sort=False)
+        merged["date"] = pd.to_datetime(merged["date"], errors="coerce")
+        merged = (
+            merged.dropna(subset=["date"])
+            .drop_duplicates(subset=["date"], keep="last")
+            .sort_values("date")
+        )
+        merged["date"] = merged["date"].dt.strftime("%Y-%m-%d")
+        merged.to_csv(path, index=False, encoding="utf-8-sig")
+        updated.append(str(symbol))
+    return updated
+
+
 def _build_scored_rows(
     config: PipelineConfig,
     top_n: int,
@@ -172,13 +228,17 @@ def _build_scored_rows(
     rank_metric: str,
     rebalance_frequency: str,
     lookback_days: int,
+    model_bundle_path: Optional[str] = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, str]:
-    bundle = load_common_model_bundle(config.market)
+    resolved_bundle_path = Path(model_bundle_path).expanduser().resolve() if model_bundle_path else get_common_model_bundle_path(config.market).resolve()
+    bundle = load_common_model_bundle(config.market, resolved_bundle_path)
     if bundle is None:
         raise FileNotFoundError("缺少完整 safety + return 模型組，請先以 train 模式建立模型封包。")
     if rank_metric not in {"volume", "turnover"}:
         raise ValueError("rank_metric must be 'volume' or 'turnover'")
-    today = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
+    # ``--as-of`` is used for deterministic backfills: no row beyond the
+    # requested signal date may influence features or model predictions.
+    today = get_reference_today().normalize()
     snapshot = pd.DataFrame()
     source_date = None
     for offset in range(8):
@@ -200,26 +260,35 @@ def _build_scored_rows(
             .head(int(top_n))
             .copy()
         )
-    elif rebalance_frequency == "quarterly":
+    elif rebalance_frequency in {"monthly", "quarterly"}:
         market = get_market_index_data(config)
         market_dates = pd.to_datetime(market.get("date"), errors="coerce").dropna().dt.normalize()
         lookback_start = source_date - pd.Timedelta(days=180)
         trading_dates = market_dates[market_dates.between(lookback_start, source_date)].tolist()
-        membership = build_quarterly_top_n_membership(
+        membership_builder = (
+            build_monthly_top_n_membership
+            if rebalance_frequency == "monthly"
+            else build_quarterly_top_n_membership
+        )
+        membership = membership_builder(
             trading_dates=trading_dates,
             top_n=int(top_n),
             rank_metric=rank_metric,
             lookback_days=int(lookback_days),
             sleep_sec=0,
+            completed_periods_only=True,
         )
         current_pool = membership[membership["date"].eq(source_date)].copy()
         if current_pool.empty:
-            raise ValueError(f"{source_date.date()} 沒有可用的季度 Top {top_n} 股票池。")
+            raise ValueError(f"{source_date.date()} 沒有可用的 {rebalance_frequency} Top {top_n} 股票池。")
     else:
-        raise ValueError("rebalance_frequency must be 'daily' or 'quarterly'")
+        raise ValueError("rebalance_frequency must be 'daily', 'monthly', or 'quarterly'")
     current_symbols = current_pool["symbol"].astype(str).tolist()
     if len(current_symbols) < int(top_n):
         raise ValueError(f"{source_date.date()} 的 {rank_metric} Top {top_n} 股票不足。")
+    cache_updates = _upsert_snapshot_ohlc(snapshot, current_symbols)
+    if cache_updates:
+        print(f"以 TWSE 當日快照補齊 {len(cache_updates)} 檔個股 OHLCV 快取。")
     shared_config = build_shared_common_model_config(config)
     current = fetch_and_prepare_multi_stock_data_with_config(symbols=current_symbols, base_config=shared_config)
     additional = [symbol for symbol in prior_symbols if symbol not in set(current_symbols)]
@@ -245,11 +314,16 @@ def _build_scored_rows(
     signal_date = scored["date"].max()
     scored = scored[scored["date"].eq(signal_date)].copy()
     if len(scored) != len(current_symbols):
-        raise ValueError("今日 Top N 預測不完整，拒絕建立 paper snapshot。")
+        scored_symbols = set(scored["symbol"].astype(str))
+        missing = sorted(set(current_symbols) - scored_symbols)
+        raise ValueError(
+            "今日 Top N 預測不完整，拒絕建立 paper snapshot。"
+            f"缺少：{', '.join(missing) or '未知'}"
+        )
     scored["historical_universe_eligible"] = True
     scored["paper_signal_generated"] = True
     scored["paper_top_n"] = int(top_n)
-    return scored, combined, _sha256(get_common_model_bundle_path(config.market))
+    return scored, combined, _sha256(resolved_bundle_path)
 
 
 def _neutralize_rows(frame: pd.DataFrame, top_n: int) -> pd.DataFrame:
@@ -303,6 +377,10 @@ def prepare_execution_rows(history: pd.DataFrame, top_n: int) -> pd.DataFrame:
     source = history.copy()
     source["date"] = pd.to_datetime(source["date"], errors="coerce").dt.normalize()
     source["symbol"] = source["symbol"].astype(str)
+    # The first D-close snapshot deliberately has no D+1 price yet.  It is a
+    # valid signal-only state, not an execution failure.
+    if source["date"].nunique() < 2:
+        return _neutralize_rows(source, top_n)
     signal_flag = source.get("paper_signal_generated", pd.Series(False, index=source.index))
     signals = source.loc[signal_flag.astype(str).str.lower().isin({"true", "1", "yes"})].copy()
     execution = _neutralize_rows(source, top_n)
@@ -354,6 +432,54 @@ def _pending_candidates(scored: pd.DataFrame, threshold: float) -> pd.DataFrame:
     return out[[column for column in columns if column in out]].sort_values("final_decision_score", ascending=False)
 
 
+def reconcile_paper_trading(config: PipelineConfig) -> dict[str, Any]:
+    """Rebuild derived account files from frozen snapshots without new signals."""
+    paths = _paths(config)
+    account = _load_account(config)
+    history = _read_csv(paths["daily_rows"])
+    summaries = _read_csv(paths["summary"])
+    if history.empty or summaries.empty:
+        raise ValueError("沒有可重建的 paper snapshots 或每日摘要。")
+    latest_summary = summaries.sort_values("date").iloc[-1].to_dict()
+    latest_date = pd.Timestamp(latest_summary["date"]).normalize()
+    rows = history[history["date"].le(latest_date)].copy()
+    execution_rows = prepare_execution_rows(rows, int(account["top_n"]))
+    all_stock_signals = {
+        symbol: frame.sort_values("date").copy()
+        for symbol, frame in execution_rows.groupby("symbol", sort=False)
+    }
+    paper_config = replace(
+        build_shared_common_model_config(config), mode="paper", output_dir=str(paths["root"]),
+        backtest_initial_capital=float(account["initial_capital"]), use_return_20d=False,
+    )
+    equity, trades, metrics = run_portfolio_backtest(
+        all_stock_signals=all_stock_signals, config=paper_config,
+        market_df=get_market_index_data(paper_config), expected_symbols=None,
+        investor_mode=True, save_snapshot=False,
+    )
+    transactions = metrics.get("execution_events", pd.DataFrame())
+    if not isinstance(transactions, pd.DataFrame):
+        transactions = pd.DataFrame(transactions)
+    transactions = _ensure_execution_event_columns(transactions)
+    holdings = _flatten_holdings(metrics.get("ending_positions", []), rows[rows["date"].eq(latest_date)])
+    signal_mask = rows.get("paper_signal_generated", pd.Series(False, index=rows.index)).astype(str).str.lower().eq("true")
+    latest_signals = rows[signal_mask & rows["date"].eq(latest_date)].copy()
+    pending = _pending_candidates(latest_signals, paper_config.backtest_entry_threshold)
+    _write_csv(paths["equity"], equity)
+    _write_csv(paths["trades"], trades)
+    _write_csv(paths["transactions"], transactions)
+    _write_csv(paths["orders"], transactions[transactions.get("side", pd.Series("", index=transactions.index)).eq("BUY")])
+    _write_csv(paths["holdings"], holdings)
+    _write_csv(paths["pending"], pending)
+    _write_json(paths["latest_run"], {
+        "signal_date": latest_date,
+        "model_bundle_sha256": latest_summary.get("model_bundle_sha256"),
+        "summary": latest_summary,
+    })
+    print(f"Paper trading 衍生帳戶資料已重建至 {latest_date.date()}；帳戶總值 {float(latest_summary['total_equity']):,.2f}。")
+    return {"account": account, "summary": latest_summary, "equity": equity, "trades": trades, "holdings": holdings, "pending": pending}
+
+
 def run_paper_trading(
     config: PipelineConfig,
     *,
@@ -365,23 +491,28 @@ def run_paper_trading(
     rebalance_frequency: str = "quarterly",
     lookback_days: int = 20,
     replace_date: bool = False,
+    model_bundle_path: Optional[str] = None,
 ) -> dict[str, Any]:
     if action == "init":
         account = initialize_paper_account(
             config, start_date=start_date, initial_capital=initial_capital,
             top_n=top_n, rank_metric=rank_metric,
             rebalance_frequency=rebalance_frequency, lookback_days=lookback_days,
+            model_bundle_path=model_bundle_path,
         )
         print(f"Paper account 已初始化：{_paths(config)['root']}")
         return {"account": account}
     if action == "status":
         return paper_status(config)
+    if action == "reconcile":
+        return reconcile_paper_trading(config)
     if action != "run":
         raise ValueError(f"不支援的 paper action：{action}")
     account = initialize_paper_account(
         config, start_date=start_date, initial_capital=initial_capital,
         top_n=top_n, rank_metric=rank_metric,
         rebalance_frequency=rebalance_frequency, lookback_days=lookback_days,
+        model_bundle_path=model_bundle_path,
     )
     paths = _paths(config)
     history = _read_csv(paths["daily_rows"])
@@ -398,6 +529,7 @@ def run_paper_trading(
         str(account.get("rank_metric", rank_metric)),
         str(account.get("rebalance_frequency", rebalance_frequency)),
         int(account.get("lookback_days", lookback_days)),
+        str(account.get("model_bundle_path") or model_bundle_path or ""),
     )
     signal_date = pd.Timestamp(scored["date"].max()).normalize()
     _ensure_signal_date_ready(signal_date)
@@ -413,7 +545,11 @@ def run_paper_trading(
         print(f"{signal_date.date()} 偵測到未完成的 paper snapshot，正在續作帳戶結算。")
         replace_date = True
     all_rows, signal_date = _append_daily_snapshot(history, combined, scored, pd.Timestamp(account["start_date"]), replace_date)
-    execution_rows = prepare_execution_rows(all_rows, int(account["top_n"]))
+    # A backfill can insert an older missing session after newer snapshots
+    # already exist. Account state for D must never consume signals or prices
+    # from D+1 onward.
+    rows_through_signal_date = all_rows[all_rows["date"].le(signal_date)].copy()
+    execution_rows = prepare_execution_rows(rows_through_signal_date, int(account["top_n"]))
     all_stock_signals = {symbol: frame.sort_values("date").copy() for symbol, frame in execution_rows.groupby("symbol", sort=False)}
     paper_config = replace(
         build_shared_common_model_config(config), mode="paper", output_dir=str(paths["root"]),
@@ -426,6 +562,7 @@ def run_paper_trading(
     transactions = metrics.get("execution_events", pd.DataFrame())
     if not isinstance(transactions, pd.DataFrame):
         transactions = pd.DataFrame(transactions)
+    transactions = _ensure_execution_event_columns(transactions)
     holdings = _flatten_holdings(metrics.get("ending_positions", []), all_rows[all_rows["date"].eq(signal_date)])
     pending = _pending_candidates(scored, paper_config.backtest_entry_threshold)
     equity_last = equity.iloc[-1] if not equity.empty else pd.Series(dtype=float)
@@ -447,7 +584,7 @@ def run_paper_trading(
     _write_csv(paths["equity"], equity)
     _write_csv(paths["trades"], trades)
     _write_csv(paths["transactions"], transactions)
-    _write_csv(paths["entry_order_results"], transactions[transactions.get("side", pd.Series("", index=transactions.index)).eq("BUY")])
+    _write_csv(paths["orders"], transactions[transactions.get("side", pd.Series("", index=transactions.index)).eq("BUY")])
     _write_csv(paths["holdings"], holdings)
     _write_csv(paths["pending"], pending)
     _write_csv(paths["summary"], summaries)

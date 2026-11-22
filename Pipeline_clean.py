@@ -409,7 +409,7 @@ def main() -> None:
                         help="DE 搜尋的進場門檻下界。")
     parser.add_argument("--optimization-entry-threshold-max", type=float, default=0.80,
                         help="DE 搜尋的進場門檻上界。")
-    parser.add_argument("--paper-action", choices=["init", "run", "status"], default="run")
+    parser.add_argument("--paper-action", choices=["init", "run", "status", "reconcile"], default="run")
     parser.add_argument("--paper-start-date", default=None)
     parser.add_argument("--paper-initial-capital", type=float, default=1_000_000.0)
     parser.add_argument(
@@ -420,9 +420,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--paper-top30-rebalance-frequency",
-        choices=["daily", "quarterly"],
-        default="quarterly",
-        help="Paper trading 股票池換股頻率，預設 quarterly。",
+        choices=["daily", "monthly", "quarterly"],
+        default="monthly",
+        help="Paper trading 股票池換股頻率，預設 monthly。",
     )
     parser.add_argument(
         "--paper-top30-lookback-days",
@@ -434,6 +434,16 @@ def main() -> None:
         "--paper-replace-date",
         action="store_true",
         help="明確重建最新交易日 snapshot；一般每日更新不得使用。",
+    )
+    parser.add_argument(
+        "--paper-model-bundle-path",
+        default=None,
+        help="凍結的 safety + return 模型封包路徑；初始化帳戶時會寫入帳戶設定並供後續每日執行沿用。",
+    )
+    parser.add_argument(
+        "--paper-output-dir",
+        default=None,
+        help="Paper Trading 帳戶根目錄；預設沿用 output，指定時會建立獨立帳戶以保留其他模擬紀錄。",
     )
     parser.add_argument(
         "--optimization-evaluation-end-date",
@@ -731,6 +741,9 @@ def main() -> None:
     if args.mode == "paper":
         from paper_trading import run_paper_trading
 
+        if args.paper_output_dir:
+            config = replace(config, output_dir=args.paper_output_dir)
+
         run_paper_trading(
             config,
             action=args.paper_action,
@@ -741,6 +754,7 @@ def main() -> None:
             rebalance_frequency=args.paper_top30_rebalance_frequency,
             lookback_days=args.paper_top30_lookback_days,
             replace_date=args.paper_replace_date,
+            model_bundle_path=args.paper_model_bundle_path,
         )
         return
 

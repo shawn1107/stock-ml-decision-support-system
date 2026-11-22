@@ -4515,8 +4515,9 @@ def save_common_model_bundle(
     return path
 
 
-def load_common_model_bundle(market: str):
-    path = get_common_model_bundle_path(market)
+def load_common_model_bundle(market: str, bundle_path: str | Path | None = None):
+    """Load the paired safety/return bundle, optionally from a frozen archive."""
+    path = Path(bundle_path).expanduser() if bundle_path else get_common_model_bundle_path(market)
     if not path.exists():
         return None
     bundle = joblib.load(path)
