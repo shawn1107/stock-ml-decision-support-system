@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from datetime import datetime
 from pathlib import Path
@@ -61,11 +62,23 @@ def calculate_metrics(equity_path: Path, trade_path: Path) -> dict[str, object]:
     }
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Generate the controlled Top-30 ablation summary from archived runs."
+    )
+    parser.add_argument("--results-dir", type=Path, default=RESULTS)
+    parser.add_argument("--report", type=Path, default=REPORT)
+    return parser.parse_args()
+
+
 def main() -> None:
+    args = parse_args()
+    results_dir = args.results_dir.expanduser().resolve()
+    report_path = args.report.expanduser().resolve()
     rows: list[dict[str, object]] = []
     for label, factor, setting in CASES:
-        equity = RESULTS / f"{label}_equity_curve.csv"
-        trades = RESULTS / f"{label}_trade_log.csv"
+        equity = results_dir / f"{label}_equity_curve.csv"
+        trades = results_dir / f"{label}_trade_log.csv"
         if not equity.exists():
             rows.append({"label": label, "factor": factor, "setting": setting, "status": "pending"})
             continue
@@ -161,11 +174,11 @@ def main() -> None:
         "",
         "## 資料與可重現性",
         "",
-        f"- 原始每組輸出位於 `{RESULTS.relative_to(ROOT)}`。",
+        f"- 原始每組輸出位於 `{results_dir}`。",
         "- 每個完成案例皆保留 `.log`、`_equity_curve.csv`、`_trade_log.csv` 與 `.done` 標記；中斷後重新執行隊列會跳過完成案例。",
         "- D+1 開盤、零／負 OHLC 防護、stop-gap 修正屬交易正確性約束，透過單元測試驗證，不把已知帶有前視或錯價的舊邏輯列為可採用對照策略。",
     ])
-    optimizer = RESULTS / "de_cs_rank_summary.json"
+    optimizer = results_dir / "de_cs_rank_summary.json"
     lines.extend(["", "## DE 權重最佳化的外層 OOS 檢驗", ""])
     if optimizer.exists():
         payload = json.loads(optimizer.read_text(encoding="utf-8"))
@@ -203,8 +216,9 @@ def main() -> None:
         "",
         "測試狀態：`test_historical_universe`、`test_paper_trading`、`test_price_adjustment` 與 `test_stop_loss` 共 14 項通過。`test_weight_optimization.py` 使用 pytest；目前系統 Python 環境未安裝 pytest，因此未列為已執行測試。",
     ])
-    REPORT.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print(f"wrote {REPORT}")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"wrote {report_path}")
     print(f"completed={len(completed)} pending={len(rows) - len(completed)}")
 
 
