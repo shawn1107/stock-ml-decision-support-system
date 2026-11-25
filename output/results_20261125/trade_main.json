@@ -1,0 +1,369 @@
+{
+ "overall": {
+  "n": 142,
+  "win_rate": 0.5070422535211268,
+  "avg": 0.03365293401466028,
+  "median": 0.0007779383855955633,
+  "avg_win": 0.10583170591109797,
+  "avg_loss": -0.040588088507389916,
+  "profit_factor": 2.6819560353848617
+ },
+ "overall_gross": {
+  "n": 142,
+  "win_rate": 0.5633802816901409,
+  "avg": 0.03958090859719093,
+  "median": 0.006517375663120972,
+  "avg_win": 0.10124041484516015,
+  "avg_loss": -0.03997974462599517,
+  "profit_factor": 3.2674744316314412
+ },
+ "avg_hold_days": 14.225352112676056,
+ "avg_cost_per_trade": 0.00609355547902078,
+ "by_entry_reason": {
+  "breakout_entry": {
+   "n": 6,
+   "win_rate": 0.16666666666666666,
+   "avg": -0.02037739523481451,
+   "median": -0.009493657061434473,
+   "avg_win": 0.00931069300163717,
+   "avg_loss": -0.02631501288210485,
+   "profit_factor": 0.07076335507301822
+  },
+  "near_support": {
+   "n": 40,
+   "win_rate": 0.475,
+   "avg": 0.038317671096182594,
+   "median": -0.003307754605134472,
+   "avg_win": 0.1307278829682306,
+   "avg_loss": -0.04529156821662277,
+   "profit_factor": 2.6114708113908454
+  },
+  "relaxed_near_support": {
+   "n": 5,
+   "win_rate": 0.4,
+   "avg": -0.019252960883286117,
+   "median": -0.016363570383813697,
+   "avg_win": 0.008919006872310831,
+   "avg_loss": -0.03803427272035075,
+   "profit_factor": 0.15633280607884648
+  },
+  "strong_trend_return_rank_top30": {
+   "n": 12,
+   "win_rate": 0.5833333333333334,
+   "avg": 0.04168427837944653,
+   "median": 0.009302396009975785,
+   "avg_win": 0.10114265880279952,
+   "avg_loss": -0.04155745421324766,
+   "profit_factor": 3.407324269607936
+  },
+  "support_proximity": {
+   "n": 79,
+   "win_rate": 0.5443037974683544,
+   "avg": 0.03752313444944829,
+   "median": 0.012532455516581662,
+   "avg_win": 0.10234664490318177,
+   "avg_loss": -0.03990494748140005,
+   "profit_factor": 3.063464285202081
+  }
+ },
+ "by_final_exit": {
+  "60日期限到期": {
+   "n": 4,
+   "win_rate": 1.0,
+   "avg": 0.1970361064004328,
+   "median": 0.18497833780640804,
+   "avg_win": 0.1970361064004328,
+   "avg_loss": NaN,
+   "profit_factor": NaN
+  },
+  "Trailing Stop（最終部位）": {
+   "n": 53,
+   "win_rate": 0.7358490566037735,
+   "avg": 0.032134970584797605,
+   "median": 0.01762286160471725,
+   "avg_win": 0.046373356958121385,
+   "avg_loss": -0.007529105740890081,
+   "profit_factor": 17.157804313091617
+  },
+  "收盤確認停損（層數 1）": {
+   "n": 16,
+   "win_rate": 0.0,
+   "avg": -0.05171389787349987,
+   "median": -0.05484245165543829,
+   "avg_win": NaN,
+   "avg_loss": -0.05171389787349987,
+   "profit_factor": 0.0
+  },
+  "收盤確認停損（層數 2）": {
+   "n": 11,
+   "win_rate": 0.09090909090909091,
+   "avg": -0.034050276909495296,
+   "median": -0.03888039360716925,
+   "avg_win": 0.0752697116529038,
+   "avg_loss": -0.044982275765735207,
+   "profit_factor": 0.1673319332372235
+  },
+  "獲利 30% 分批出場": {
+   "n": 1,
+   "win_rate": 1.0,
+   "avg": 0.13510735737902352,
+   "median": 0.13510735737902352,
+   "avg_win": 0.13510735737902352,
+   "avg_loss": NaN,
+   "profit_factor": NaN
+  },
+  "獲利 50% 全出": {
+   "n": 18,
+   "win_rate": 1.0,
+   "avg": 0.25631763025526483,
+   "median": 0.20901598882729966,
+   "avg_win": 0.25631763025526483,
+   "avg_loss": NaN,
+   "profit_factor": NaN
+  },
+  "第二止盈（30% 分批）": {
+   "n": 4,
+   "win_rate": 1.0,
+   "avg": 0.03549772469908824,
+   "median": 0.029987108449575438,
+   "avg_win": 0.03549772469908824,
+   "avg_loss": NaN,
+   "profit_factor": NaN
+  },
+  "跳空停損（層數 1）": {
+   "n": 24,
+   "win_rate": 0.125,
+   "avg": -0.04424637086690205,
+   "median": -0.05395819639972764,
+   "avg_win": 0.012713227921689432,
+   "avg_loss": -0.0523834564081294,
+   "profit_factor": 0.03467078237896405
+  },
+  "跳空停損（層數 2）": {
+   "n": 9,
+   "win_rate": 0.1111111111111111,
+   "avg": -0.03716151070829973,
+   "median": -0.039494234081495064,
+   "avg_win": 0.0062090620018059066,
+   "avg_loss": -0.04258283229706294,
+   "profit_factor": 0.01822642385108025
+  },
+  "跳空停損（層數 3）": {
+   "n": 2,
+   "win_rate": 0.5,
+   "avg": -0.0025274640617978777,
+   "median": -0.0025274640617978777,
+   "avg_win": 0.01274342044066689,
+   "avg_loss": -0.017798348564262646,
+   "profit_factor": 0.7159889241777431
+  }
+ },
+ "exit_rows_by_trigger": {
+  "take_profit": 188,
+  "trailing": 53,
+  "gap_down": 35,
+  "close_confirm": 27,
+  "time_exit": 4
+ },
+ "exit_rows_by_reason": {
+  "第一止盈": 79,
+  "第二止盈": 68,
+  "Trailing Stop": 53,
+  "跳空停損": 35,
+  "收盤確認停損": 27,
+  "獲利 30% 分批出場": 23,
+  "獲利 50% 全出": 18,
+  "60日期限到期": 4
+ },
+ "adds": {
+  "add1_trades": 43,
+  "add2_trades": 8,
+  "with_add": {
+   "n": 43,
+   "win_rate": 0.46511627906976744,
+   "avg": 0.03597850082704941,
+   "median": -0.005283087901522202,
+   "avg_win": 0.11895494000892659,
+   "avg_loss": -0.03617492454849597,
+   "profit_factor": 2.8594137944907603
+  },
+  "no_add": {
+   "n": 99,
+   "win_rate": 0.5252525252525253,
+   "avg": 0.032642839338572066,
+   "median": 0.008915361075771719,
+   "avg_win": 0.10078430818116385,
+   "avg_loss": -0.04274772193408271,
+   "profit_factor": 2.608467493682979
+  }
+ },
+ "spearman_entry_score_vs_ret": {
+  "rho": -0.012816455502507878,
+  "p": 0.8796743766665909,
+  "n": 142
+ },
+ "spearman_entry_r20_vs_ret": {
+  "rho": 0.11438396784516054,
+  "p": 0.1752748667946684,
+  "n": 142
+ },
+ "by_entry_score_tercile": {
+  "低": {
+   "n": 48,
+   "win_rate": 0.4583333333333333,
+   "avg": 0.028710453682377013,
+   "median": -0.0024608162647352296,
+   "avg_win": 0.09631191597884504,
+   "avg_loss": -0.028490783645403653,
+   "profit_factor": 2.860388087257584
+  },
+  "中": {
+   "n": 47,
+   "win_rate": 0.5319148936170213,
+   "avg": 0.021896033510614515,
+   "median": 0.0062090620018059066,
+   "avg_win": 0.080780805391905,
+   "avg_loss": -0.04501847999085193,
+   "profit_factor": 2.0390819455073133
+  },
+  "高": {
+   "n": 47,
+   "win_rate": 0.5319148936170213,
+   "avg": 0.05045747400699532,
+   "median": 0.013267880574453321,
+   "avg_win": 0.13926002157067352,
+   "avg_loss": -0.05045451186082077,
+   "profit_factor": 3.1364890606545384
+  }
+ },
+ "by_year": {
+  "2025": {
+   "n": 89,
+   "win_rate": 0.5056179775280899,
+   "avg": 0.039108336150239426,
+   "median": 0.00030208523429490976,
+   "avg_win": 0.11176076291455367,
+   "avg_loss": -0.03519528213144559,
+   "profit_factor": 3.2476165364049625
+  },
+  "2026": {
+   "n": 53,
+   "win_rate": 0.5094339622641509,
+   "avg": 0.024491975711517937,
+   "median": 0.013267880574453321,
+   "avg_win": 0.09594994423867184,
+   "avg_loss": -0.04971437622052648,
+   "profit_factor": 2.0042557965003627
+  }
+ },
+ "trailing_stop_future_return_summary": [
+  {
+   "group": "all_trailing_stop_exits",
+   "exit_count": 53,
+   "future_return_10d": 0.053598756401953204,
+   "future_return_20d": 0.09755288508969127
+  },
+  {
+   "group": "peak_profit_over_20pct",
+   "exit_count": 7,
+   "future_return_10d": 0.09340289933479255,
+   "future_return_20d": 0.21618229418068405
+  }
+ ],
+ "rejection_future_return_summary": [
+  {
+   "rejection_reason": "rejected_strong_by_return_rank",
+   "candidate_count": 1440,
+   "future_return_10d": 0.04259185486996251,
+   "future_return_20d": 0.09768003477484155
+  },
+  {
+   "rejection_reason": "rejected_strong_by_trend",
+   "candidate_count": 1406,
+   "future_return_10d": 0.03551181481847411,
+   "future_return_20d": 0.07874864186052477
+  },
+  {
+   "rejection_reason": "rejected_strong_by_high_position",
+   "candidate_count": 1394,
+   "future_return_10d": 0.04165366770601796,
+   "future_return_20d": 0.08733436876996582
+  },
+  {
+   "rejection_reason": "rejected_by_support_zone",
+   "candidate_count": 1010,
+   "future_return_10d": 0.044602353133719276,
+   "future_return_20d": 0.09369767959030688
+  },
+  {
+   "rejection_reason": "rejected_by_position_limit",
+   "candidate_count": 759,
+   "future_return_10d": 0.04290683814179077,
+   "future_return_20d": 0.09133539432140525
+  },
+  {
+   "rejection_reason": "rejected_by_market_filter",
+   "candidate_count": 521,
+   "future_return_10d": 0.013293520555681856,
+   "future_return_20d": 0.04294634136447609
+  },
+  {
+   "rejection_reason": "rejected_by_total_exposure",
+   "candidate_count": 336,
+   "future_return_10d": 0.045426356484316845,
+   "future_return_20d": 0.0958238756763523
+  },
+  {
+   "rejection_reason": "rejected_by_rr",
+   "candidate_count": 108,
+   "future_return_10d": 0.04624188346791353,
+   "future_return_20d": 0.0715384820534874
+  },
+  {
+   "rejection_reason": "rejected_strong_by_rr",
+   "candidate_count": 34,
+   "future_return_10d": 0.02125549951146287,
+   "future_return_20d": 0.016707691852809528
+  },
+  {
+   "rejection_reason": "rejected_strong_by_atr_risk",
+   "candidate_count": 18,
+   "future_return_10d": 0.10161319519743683,
+   "future_return_20d": 0.2566299141210586
+  }
+ ],
+ "engine_counts": {
+  "total_entries": 142,
+  "add1_count": 43,
+  "add2_count": 8,
+  "gap_down_stop_count": 35,
+  "close_confirm_stop_count": 27,
+  "trailing_stop_exit_count": 53,
+  "false_breakdown_count": 182,
+  "profit_30_count": 23,
+  "profit_50_count": 18,
+  "expired_count": 4,
+  "trend_break_count": 0,
+  "re_entry_count": 48,
+  "filter_days": 108,
+  "filtered_entries": 186,
+  "avg_positions": 5.026699029126213,
+  "capital_utilization": 0.4938256539922736,
+  "total_days": 412,
+  "avg_exposure": 0.36322046415854226,
+  "cooldown_rejected_count": 0
+ },
+ "entry_primary_rejection_counts": {
+  "rejected_by_market_filter": 175,
+  "rejected_by_support_zone": 476,
+  "rejected_by_stop_loss_pct": 0,
+  "rejected_by_rr": 25,
+  "rejected_by_cash": 0,
+  "rejected_by_position_limit": 447,
+  "rejected_by_total_exposure": 27,
+  "rejected_by_single_position_limit": 0,
+  "rejected_by_existing_position": 730,
+  "rejected_by_momentum_condition": 0,
+  "rejected_by_volume_confirmation": 0
+ }
+}
