@@ -954,6 +954,9 @@ def run_backtest(
     return trade_log_df, equity_curve
 
 
+COST_SETTINGS: dict = {"deduct_from_cash": True}
+
+
 def run_portfolio_backtest(
     all_stock_signals: dict[str, pd.DataFrame],
     config: PipelineConfig,
@@ -1016,6 +1019,10 @@ def run_portfolio_backtest(
     tax_rate       = config.backtest_tax_rate
     slippage_rate  = config.backtest_slippage_rate
     fee_discount   = config.backtest_fee_discount
+    # 2026-11-25 修正：交易成本實際從現金扣除（買進：滑價/2＋手續費；賣出：滑價/2＋手續費＋證交稅）。
+    # COST_SETTINGS["deduct_from_cash"]=False 可重現舊做法（成本只反映在交易紀錄的淨報酬）。
+    _buy_cost_rate  = (slippage_rate / 2 + buy_fee_rate * fee_discount) if COST_SETTINGS["deduct_from_cash"] else 0.0
+    _sell_cost_rate = (slippage_rate / 2 + sell_fee_rate * fee_discount + tax_rate) if COST_SETTINGS["deduct_from_cash"] else 0.0
 
     # ── 20 日報酬輔助分數（return_20d_score）：trailing 倍數 / 第一止盈比例 /
     #    加碼1 條件鬆緊，依進場當下的 return_20d_score 決定 ─────────────
@@ -1992,7 +1999,7 @@ def run_portfolio_backtest(
                         trailing_stop_stage1_count += 1
                     elif _ts_stage == 2:
                         trailing_stop_stage2_count += 1
-                cash += pos["shares"] * stop_ep
+                cash += pos["shares"] * stop_ep * (1 - _sell_cost_rate)
                 trade_log.append(_log(pos,
                     exit_date=current_date, exit_price=stop_ep, exit_reason=exit_reason,
                     exit_trigger=exit_trigger,
@@ -2016,7 +2023,7 @@ def run_portfolio_backtest(
 
                 # ── 動態獲利保護 50% → 全部剩餘部位出場 ─────────────
                 if profit_now >= 0.50:
-                    cash += pos["shares"] * today_close
+                    cash += pos["shares"] * today_close * (1 - _sell_cost_rate)
                     trade_log.append(_log(pos,
                         exit_date=current_date, exit_price=today_close,
                         exit_reason="獲利 50% 全出",
@@ -2039,7 +2046,7 @@ def run_portfolio_backtest(
                 elif profit_now >= 0.30 and not pos.get("profit_30_done", False):
                     exit_shares = pos["shares"] * 0.50
                     proceeds    = exit_shares * today_close
-                    cash       += proceeds
+                    cash       += proceeds * (1 - _sell_cost_rate)
                     trade_log.append(_log(pos, partial_exit=True,
                         exit_date=current_date, exit_price=today_close,
                         exit_reason="獲利 30% 分批出場",
@@ -2068,7 +2075,7 @@ def run_portfolio_backtest(
                     base_shares = pos["shares"]
                     exit_shares = base_shares * ratio
                     proceeds    = exit_shares * tp1
-                    cash       += proceeds
+                    cash       += proceeds * (1 - _sell_cost_rate)
                     trade_log.append(_log(pos, partial_exit=True,
                         exit_date=current_date, exit_price=tp1,
                         exit_reason=f"第一止盈（{round(ratio * 100)}% 分批）",
@@ -2095,7 +2102,7 @@ def run_portfolio_backtest(
                     base_shares = pos.get("shares_at_tp1", pos["shares"])
                     exit_shares = min(base_shares * tp2_ratio, pos["shares"])
                     proceeds    = exit_shares * tp2
-                    cash       += proceeds
+                    cash       += proceeds * (1 - _sell_cost_rate)
                     trade_log.append(_log(pos, partial_exit=True,
                         exit_date=current_date, exit_price=tp2,
                         exit_reason="第二止盈（30% 分批）",
@@ -2115,7 +2122,7 @@ def run_portfolio_backtest(
 
                 # ── 條件四：60 日期限到期 ─────────────────────────────────────
                 elif pos["holding_days"] >= max_hold_days:
-                    cash += pos["shares"] * today_close
+                    cash += pos["shares"] * today_close * (1 - _sell_cost_rate)
                     trade_log.append(_log(pos,
                         exit_date=current_date, exit_price=today_close,
                         exit_reason="60日期限到期",
@@ -2212,7 +2219,7 @@ def run_portfolio_backtest(
                         filtered_entries_count += 1
                     else:
                         add_shares = add_value / today_close
-                        cash -= add_value
+                        cash -= add_value * (1 + _buy_cost_rate)
                         _add_layer(pos, layer_id=2, entry_date=current_date,
                                    entry_price=today_close, shares=add_shares, cost=add_value)
                         pos["add1_triggered"] = True
@@ -2301,7 +2308,7 @@ def run_portfolio_backtest(
                         filtered_entries_count += 1
                     else:
                         add_shares = add_value / today_close
-                        cash -= add_value
+                        cash -= add_value * (1 + _buy_cost_rate)
                         _add_layer(pos, layer_id=3, entry_date=current_date,
                                    entry_price=today_close, shares=add_shares, cost=add_value)
                         pos["add2_triggered"] = True
@@ -2483,7 +2490,7 @@ def run_portfolio_backtest(
                     continue
 
                 shares = position_value / close
-                cash  -= position_value
+                cash  -= position_value * (1 + _buy_cost_rate)
 
                 entry_counter += 1
                 entry_date_str = pd.Timestamp(current_date).strftime("%Y-%m-%d")

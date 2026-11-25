@@ -351,6 +351,10 @@ def _join_notes(notes: list[str]) -> str:
     return "; ".join(clean_notes)
 
 
+RULE_SETTINGS: dict = {"neutral_confidence_note_penalty": False}
+NEUTRAL_CONFIDENCE_NOTES = {"模型分數可作為輔助參考"}
+
+
 def _has_material_warning(value) -> bool:
     if value is None:
         return False
@@ -771,7 +775,12 @@ def apply_second_layer_rule_filter(row: pd.Series) -> pd.Series:
 
     if _has_material_warning(row.get("risk_warning", "")):
         add_rule(-0.05, "risk warning requires protection")
-    if _has_material_warning(row.get("model_confidence_note", "")):
+    # 2026-11-25 修正：中性說明「模型分數可作為輔助參考」不是警示，不應扣分；只有「信心較低」「模型分歧」才扣 0.05。
+    # RULE_SETTINGS["neutral_confidence_note_penalty"]=True 可重現舊做法（任何非空說明都扣分）。
+    _conf_note = normalize_text_for_report(str(row.get("model_confidence_note", "") or "")).strip()
+    if _has_material_warning(_conf_note) and (
+        RULE_SETTINGS["neutral_confidence_note_penalty"] or _conf_note not in NEUTRAL_CONFIDENCE_NOTES
+    ):
         add_rule(-0.05, "model confidence note requires caution")
 
     score = _clip01(score, default=0.50)

@@ -491,7 +491,16 @@ def add_pivots(df: pd.DataFrame, left: int = 3, right: int = 3) -> pd.DataFrame:
         if pd.notna(current_low) and current_low == low_window.min() and (low_window == current_low).sum() == 1:
             out.at[i, "pivot_low"] = current_low
 
+    # 2026-11-25 修正前視：第 i 根的樞紐點要看到 i+right 根才確認，
+    # 因此延後 right 根才出現（確認日才可用）。PIVOT_SETTINGS["confirmed"]=False 可重現舊做法。
+    if PIVOT_SETTINGS["confirmed"] and right > 0:
+        out["pivot_high"] = out["pivot_high"].shift(right)
+        out["pivot_low"] = out["pivot_low"].shift(right)
+
     return out
+
+
+PIVOT_SETTINGS: dict = {"confirmed": True}
 
 
 def add_recent_fib_features(df: pd.DataFrame, lookback: int = 10) -> pd.DataFrame:

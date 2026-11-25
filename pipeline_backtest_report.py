@@ -350,6 +350,9 @@ def _symbol_eligibility_cutoff_date(
     return pd.Timestamp(dates.dropna().min()) + pd.DateOffset(months=months)
 
 
+ELIGIBILITY_SETTINGS: dict = {"screening_only": True, "n_folds_for_screening": 2}
+
+
 def filter_suitable_symbols(
     oos_df: pd.DataFrame,
     config: PipelineConfig,
@@ -379,9 +382,15 @@ def filter_suitable_symbols(
 
     symbols = sorted(oos_df["symbol"].astype(str).unique().tolist())
 
-    # 後半段（第 7-12 折）資料，用於豁免判斷
+    # 2026-11-25 修正前視：篩選只能用篩選期（前 n 折）資料，與 _symbol_eligibility_cutoff_date 一致；
+    # 豁免改看篩選期的後一半（第 n 折）。ELIGIBILITY_SETTINGS["screening_only"]=False 可重現舊做法（全 12 折、豁免看第 7-12 折）。
     has_fold_col = "oos_fold" in oos_df.columns
-    if has_fold_col:
+    n_screen = int(ELIGIBILITY_SETTINGS.get("n_folds_for_screening", 2))
+    if has_fold_col and ELIGIBILITY_SETTINGS.get("screening_only", True):
+        _fold_no = pd.to_numeric(oos_df["oos_fold"], errors="coerce")
+        late_folds_df = oos_df[_fold_no == n_screen].copy()
+        oos_df = oos_df[_fold_no <= n_screen].copy()
+    elif has_fold_col:
         late_folds_df = oos_df[pd.to_numeric(oos_df["oos_fold"], errors="coerce") >= 7].copy()
     else:
         late_folds_df = pd.DataFrame()

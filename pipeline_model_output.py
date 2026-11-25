@@ -3826,6 +3826,13 @@ def enrich_multi_stock_decision_fields(prediction_results: pd.DataFrame) -> pd.D
 
     out["risk_warning"] = out.apply(lambda row: get_single_diagnostic_risk_warning(row, risk_thresholds), axis=1)
 
+    # 2026-11-25 修正：多股排行與個股診斷使用相同的第三層進場計畫與覆寫邏輯，避免同一支股票兩種模式結論不一致。
+    entry_plan_df = out.apply(build_entry_plan, axis=1, result_type="expand")
+    out = _concat_overwrite(out, entry_plan_df)
+
+    override_df = out.apply(_apply_entry_plan_override_row, axis=1, result_type="expand")
+    out = _concat_overwrite(out, override_df)
+
     final_decision_df = out.apply(build_final_decision, axis=1, result_type="expand")
     out = _concat_overwrite(out, final_decision_df)
     if "technical_filter_result" in out.columns:
