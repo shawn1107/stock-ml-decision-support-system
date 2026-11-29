@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
-from tempfile import NamedTemporaryFile
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 import pandas as pd
@@ -11,9 +12,12 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from pipeline_monte_carlo import DEFAULT_MDD_THRESHOLD_PERCENT, INFERENCE_BLOCK_SIZE, PAIRED_EQUITY_COLUMNS
+
 
 BASE_DIR = Path(__file__).resolve().parent
 PIPELINE_SCRIPT = BASE_DIR / "Pipeline_clean.py"
+MONTE_CARLO_SCRIPT = BASE_DIR / "pipeline_monte_carlo.py"
 OUTPUT_DIR = BASE_DIR / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
 PAGE_TITLE = "台股投資決策支援系統"
@@ -128,67 +132,90 @@ def make_command(analysis_type: str, market: str, top_n: int) -> list[str]:
 
 
 def init_run_state() -> None:
-    defaults = {"model_process": None, "model_running": False, "last_status": "尚未執行"}
+    defaults = {
+        "model_process": None, "model_phase": None, "model_log": None, "last_status": "尚未執行",
+    }
     for key, value in defaults.items():
         if key not in st.session_state:
             st.session_state[key] = value
 
 
-def sync_process_state() -> None:
-    process = st.session_state.model_process
-    if process is None:
-        st.session_state.model_running = False
-        return
-    returncode = process.poll()
-    if returncode is None:
-        return
-
-    st.session_state.model_running = False
-    st.session_state.model_process = None
-    st.session_state.last_status = "執行成功" if returncode == 0 else "執行失敗"
-
-
-def start_model_process(command: list[str]) -> bool:
-    if st.session_state.model_running:
+def start_model_process(command: list[str], phase: str) -> bool:
+    if st.session_state.model_process is not None:
         return False
+    st.session_state.model_phase = phase
     try:
         log_dir = BASE_DIR / "logs"
         log_dir.mkdir(exist_ok=True)
         # A file lets the pipeline write output even when the browser is idle.
         with NamedTemporaryFile(dir=log_dir, prefix="dashboard_", suffix=".log", delete=False) as log:
-            process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=BASE_DIR)
+            process = subprocess.Popen(
+                command, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                cwd=BASE_DIR, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+            )
+            st.session_state.model_log = Path(log.name)
     except OSError:
         st.session_state.last_status = "執行失敗"
         return False
 
     st.session_state.model_process = process
-    st.session_state.model_running = True
     st.session_state.last_status = "執行中"
+    return True
+
+
+def backtest_equity_from_log(log_path: Path) -> Path | None:
+    # The backtest report prints this line after writing its portfolio equity CSV.
+    prefix = "每日淨值曲線已輸出："
+    equity_path = None
+    try:
+        with log_path.open(encoding="utf-8", errors="replace") as log:
+            for line in log:
+                if line.startswith(prefix):
+                    equity_path = (BASE_DIR / line.removeprefix(prefix).strip()).resolve()
+    except OSError:
+        return None
+    if equity_path is not None and equity_path.parent == OUTPUT_DIR.resolve() and equity_path.is_file():
+        return equity_path
+    return None
+
+
+def sync_process_state() -> bool:
+    process = st.session_state.model_process
+    if process is None or (returncode := process.poll()) is None:
+        return False
+    st.session_state.model_process = None
+    if returncode != 0:
+        st.session_state.last_status = "執行失敗"
+    elif st.session_state.model_phase == "backtest":
+        equity_path = backtest_equity_from_log(st.session_state.model_log)
+        if equity_path is None:
+            st.session_state.last_status = "回測沒有淨值結果"
+        else:
+            start_model_process([
+                sys.executable, str(MONTE_CARLO_SCRIPT),
+                "--equity-csv", str(equity_path),
+                "--mdd-threshold-percent", str(DEFAULT_MDD_THRESHOLD_PERCENT),
+                "--output-dir", str(OUTPUT_DIR),
+            ], "monte_carlo")
+    else:
+        st.session_state.last_status = "執行成功"
     return True
 
 
 def stop_model_process() -> None:
     process = st.session_state.model_process
-    if process is None or process.poll() is not None:
-        sync_process_state()
+    if process is None:
         return
-
-    process.terminate()
-    try:
-        process.wait(timeout=5)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
     st.session_state.last_status = "已停止"
-    st.session_state.model_running = False
     st.session_state.model_process = None
-
-
-def run_status_label() -> str:
-    if st.session_state.model_running:
-        return "執行中"
-    return st.session_state.last_status
 
 
 def prepare_equity_curve(equity_df: pd.DataFrame) -> pd.DataFrame:
@@ -511,11 +538,19 @@ def render_validation() -> None:
 
 
 SIMULATION_PREFIX = "monte_carlo_block_bootstrap_"
+STRATEGY_NAME = "系統策略"
+BENCHMARK_NAMES = {
+    "etf_0050": "0050 買進持有",
+    "taiex": "TAIEX 加權指數",
+    "top30_equal_weight": "Top 30 等權買進持有",
+    "tsmc_2330": "台積電買進持有",
+}
+RELATIVE_BENCHMARKS = ("etf_0050", "taiex", "top30_equal_weight")
 SIMULATION_METRICS = {
     "total_return": "累積報酬",
-    "cagr": "年化報酬",
-    "max_drawdown": "最大回撤",
-    "sharpe_ratio": "夏普比率",
+    "cagr": "年化報酬 CAGR",
+    "max_drawdown": "最大回撤 MDD",
+    "sharpe_ratio": "Sharpe ratio",
     "calmar_ratio": "卡瑪比率",
     "final_equity": "期末資產",
 }
@@ -528,13 +563,11 @@ def simulation_value(metric: str, value) -> str:
     return format_number(value, 0 if metric == "final_equity" else 2)
 
 
-def render_benchmark_inference(data: pd.DataFrame, block_size: int) -> None:
-    required = {"block_size", "benchmark_label", "metric"}
-    if data.empty or not required.issubset(data.columns):
+def render_benchmark_inference(work: pd.DataFrame) -> None:
+    if work.empty or not {"benchmark", "metric"}.issubset(work.columns):
         return
-    work = data.loc[numeric_series(data, "block_size").eq(block_size)].copy()
-    if work.empty:
-        return
+    work = work.copy()
+    work["比較基準"] = work["benchmark"].map(BENCHMARK_NAMES).fillna(work["benchmark"])
     work["指標"] = work["metric"].map(SIMULATION_METRICS).fillna(work["metric"])
     differences = {
         "historical_difference": "回測差距", "difference_p025": "模擬差距第 2.5 百分位",
@@ -547,13 +580,78 @@ def render_benchmark_inference(data: pd.DataFrame, block_size: int) -> None:
         if column in work:
             work[column] = numeric_series(work, column).round(4)
     with st.expander("查看基準比較與統計檢定"):
-        st.caption("差距為策略減去基準。若有多項比較，可參考 Holm 校正後的 p 值。")
+        st.caption("差距為系統策略減去基準。若有多項比較，可參考 Holm 校正後的 p 值。")
         summary_table(work, {
-            "benchmark_label": "比較基準", "指標": "指標",
+            "比較基準": "比較基準", "指標": "指標",
             **{label: label for label in differences.values()},
             "p_value_one_sided": "單尾 p 值", "p_value_holm": "Holm 校正 p 值",
             "decision_holm": "檢定結果",
         })
+
+
+def render_paired_simulation(suffix: str) -> None:
+    risks, relative, inference = (
+        result_data(OUTPUT_DIR / f"{SIMULATION_PREFIX}{report}_{suffix}")
+        for report in ("paired_risk_summary", "relative_performance", "benchmark_inference")
+    )
+    blocks = pd.concat([numeric_series(frame, "block_size") for frame in (risks, relative, inference)]).dropna()
+    blocks = blocks.loc[np.isfinite(blocks) & blocks.gt(0)]
+    st.markdown("#### 配對模擬風險機率")
+    if blocks.empty:
+        st.info("這個模擬批次尚無配對模擬結果。")
+        return
+
+    block_size = INFERENCE_BLOCK_SIZE if blocks.eq(INFERENCE_BLOCK_SIZE).any() else int(blocks.min())
+    st.caption(f"配對模擬區塊長度為 {block_size} 個交易日。")
+    portfolio_names = {"strategy": STRATEGY_NAME, **BENCHMARK_NAMES}
+    risks = risks.loc[numeric_series(risks, "block_size").eq(block_size)].copy()
+    if not risks.empty and "portfolio" in risks:
+        threshold = numeric_series(risks, "mdd_threshold").dropna()
+        threshold_label = (
+            f"{SIMULATION_METRICS['max_drawdown']}<br>超過 {format_pct(abs(threshold.iloc[0]))}"
+            if not threshold.empty else f"{SIMULATION_METRICS['max_drawdown']}<br>超過門檻"
+        )
+        risks["組合"] = risks["portfolio"].map(portfolio_names)
+        risk_data = pd.DataFrame({
+            "組合": risks["組合"],
+            threshold_label: numeric_series(risks, "prob_mdd_worse_than_threshold"),
+            "總報酬低於 0%": numeric_series(risks, "prob_total_return_below_zero"),
+        }).dropna(subset=["組合"])
+        risk_data = risk_data.melt(id_vars="組合", var_name="風險事件", value_name="模擬機率").dropna()
+    else:
+        risk_data = pd.DataFrame()
+    if risk_data.empty:
+        st.info("這個模擬批次尚無配對風險機率。")
+    else:
+        fig = px.bar(
+            risk_data, x="風險事件", y="模擬機率", color="組合", barmode="group",
+            category_orders={"組合": list(portfolio_names.values())},
+        )
+        fig.update_traces(hovertemplate="%{y:.2%}")
+        fig.update_layout(hovermode="x unified")
+        fig.update_yaxes(tickformat=".0%", range=[0, 1])
+        chart(fig, "monte_carlo_paired_risks", height=360)
+
+    st.markdown("#### 模擬相對績效")
+    relative = relative.loc[numeric_series(relative, "block_size").eq(block_size)]
+    if "benchmark" in relative:
+        relative = relative.loc[relative["benchmark"].isin(RELATIVE_BENCHMARKS)]
+    if relative.empty or "benchmark" not in relative:
+        st.info("這個模擬批次尚無相對績效。")
+    else:
+        relative = relative.drop_duplicates("benchmark").set_index("benchmark").reindex(RELATIVE_BENCHMARKS)
+        columns = {
+            "total_return_win_probability": "策略總報酬較高的比例",
+            "cagr_win_probability": "策略 CAGR 較高的比例",
+            "max_drawdown_win_probability": "策略 MDD 較小的比例",
+            "sharpe_ratio_win_probability": "策略 Sharpe ratio 較高的比例",
+        }
+        table = pd.DataFrame({"比較基準": [BENCHMARK_NAMES[key] for key in relative.index]}, index=relative.index)
+        for key, label in columns.items():
+            table[label] = numeric_series(relative, key).map(format_pct)
+        st.dataframe(table, hide_index=True)
+
+    render_benchmark_inference(inference.loc[numeric_series(inference, "block_size").eq(block_size)])
 
 
 def render_monte_carlo() -> None:
@@ -581,7 +679,7 @@ def render_monte_carlo() -> None:
     metric_cards([
         ("模擬次數", format_number(row.get("n_simulations"), 0), "此區塊長度產生的模擬路徑數。"),
         ("累積報酬中位數", format_pct(row.get("total_return_p50")), "一半模擬路徑的累積報酬低於或等於此數值。"),
-        (risk_label, format_pct(row.get("prob_mdd_worse_than_threshold")), "最大回撤比設定門檻更深的模擬比例。"),
+        (risk_label, format_pct(row.get("prob_mdd_worse_than_threshold")), "最大回撤 MDD 比設定門檻更深的模擬比例。"),
     ])
     loss_probability = row.get("prob_total_return_below_zero")
     if to_float(loss_probability) is not None:
@@ -613,15 +711,7 @@ def render_monte_carlo() -> None:
     ]
     if rows:
         st.dataframe(pd.DataFrame(rows), hide_index=True)
-    render_benchmark_inference(
-        result_data(OUTPUT_DIR / f"{SIMULATION_PREFIX}benchmark_inference_{suffix}"), block_size,
-    )
-
-
-BENCHMARKS = {
-    "taiex_equity": "加權指數", "etf_0050_equity": "0050 買進持有",
-    "top30_equity": "前 30 檔等權持有", "tsmc_equity": "台積電買進持有",
-}
+    render_paired_simulation(suffix)
 
 
 def render_portfolio() -> None:
@@ -667,18 +757,18 @@ def render_portfolio() -> None:
     st.caption(f"{date_range(dates)}　·　{len(equity):,} 個交易日")
     metric_cards([
         ("累積報酬", format_pct(total_return), "期末資產相對起始資產的變化。"),
-        ("年化報酬", format_pct(cagr), "將整段回測報酬換算為年複合報酬。"),
-        ("最大回撤", format_pct(mdd), "回測期間資產從先前高點跌至低點的最大幅度。"),
+        (SIMULATION_METRICS["cagr"], format_pct(cagr), "將整段回測報酬換算為年複合報酬。"),
+        (SIMULATION_METRICS["max_drawdown"], format_pct(mdd), "回測期間資產從先前高點跌至低點的最大幅度。"),
         ("期末資產", format_number(final, 0), "回測最後一日的組合總資產，單位為新台幣。"),
-        ("Sharpe ratio", format_number(sharpe_ratio), "夏普比率衡量每單位波動的超額報酬，以每年 252 個交易日及 1.5% 無風險利率計算。"),
+        (SIMULATION_METRICS["sharpe_ratio"], format_number(sharpe_ratio), "衡量每單位波動的超額報酬，以每年 252 個交易日及 1.5% 無風險利率計算。"),
     ])
 
-    comparison = pd.DataFrame({"日期": dates, "策略組合": equity["total_equity"] / initial - 1}) if initial > 0 else None
-    drawdown_history = pd.DataFrame({"日期": dates, "策略組合": equity["drawdown"]})
+    comparison = pd.DataFrame({"日期": dates, STRATEGY_NAME: equity["total_equity"] / initial - 1}) if initial > 0 else None
+    drawdown_history = pd.DataFrame({"日期": dates, STRATEGY_NAME: equity["drawdown"]})
     benchmark_returns = []
     if comparison is not None:
-        for column, label in BENCHMARKS.items():
-            values = numeric_series(equity, column)
+        for benchmark, label in BENCHMARK_NAMES.items():
+            values = numeric_series(equity, PAIRED_EQUITY_COLUMNS[benchmark])
             start, end = values.iloc[[0, -1]]
             if pd.notna(start) and start > 0 and pd.notna(end):
                 comparison[label] = values / start - 1
@@ -690,7 +780,7 @@ def render_portfolio() -> None:
         fig.update_yaxes(tickformat=".0%")
         chart(fig, "portfolio_comparison", height=365)
 
-    st.markdown("#### 最大回撤走勢")
+    st.markdown(f"#### {SIMULATION_METRICS['max_drawdown']} 走勢")
     fig = px.line(
         drawdown_history, x="日期", y=drawdown_history.columns[1:].tolist(),
         labels={"value": "當日回撤", "variable": "組合"},
@@ -702,7 +792,7 @@ def render_portfolio() -> None:
 
     st.subheader("回測模擬數值")
     st.dataframe(pd.DataFrame([
-        {"組合": "策略組合", "期末資產": format_number(final, 0), "累積報酬": format_pct(total_return)},
+        {"組合": STRATEGY_NAME, "期末資產": format_number(final, 0), "累積報酬": format_pct(total_return)},
         *benchmark_returns,
     ]), hide_index=True)
     with st.expander("查看資金與回撤明細"):
@@ -724,39 +814,50 @@ def render_portfolio() -> None:
         })
 
 
+@st.fragment(run_every=2)
 def render_update_controls() -> None:
     init_run_state()
-    sync_process_state()
-    with st.sidebar:
-        st.header("分析設定")
-        analysis_type = st.radio("分析類型", list(ANALYSIS_TYPES), format_func=ANALYSIS_TYPES.get)
-        market = st.selectbox("市場", ["TWSE", "TPEX"], format_func={"TWSE": "上市", "TPEX": "上櫃"}.get)
-        top_n = st.number_input("候選股票數量", min_value=5, value=30)
-        if analysis_type == "backtest":
-            st.caption("以所選市場的候選股票進行回測。")
-        running = st.session_state.model_running
-        if st.button("執行分析", type="primary", width="stretch", disabled=running or not PIPELINE_SCRIPT.is_file()):
-            if start_model_process(make_command(analysis_type, market, top_n)):
-                st.rerun()
-        status = run_status_label()
-        if running:
-            st.info("分析執行中，完成後可重新整理查看結果。")
-            if st.button("停止分析", width="stretch"):
-                stop_model_process()
-                st.rerun()
-        elif status == "執行失敗":
-            st.error("分析未完成，請再試一次。")
-        elif status == "執行成功":
-            st.success("分析已完成。")
-        elif status == "已停止":
-            st.info("分析已停止。")
-        if st.button("重新整理結果", width="stretch"):
+    if sync_process_state():
+        st.rerun()
+
+    st.header("分析設定")
+    analysis_type = st.radio("分析類型", list(ANALYSIS_TYPES), format_func=ANALYSIS_TYPES.get)
+    market = st.selectbox("市場", ["TWSE", "TPEX"], format_func={"TWSE": "上市", "TPEX": "上櫃"}.get)
+    top_n = st.number_input("候選股票數量", min_value=5, value=30)
+    if analysis_type == "backtest":
+        st.caption("回測所選市場的候選股票，完成後自動執行蒙地卡羅模擬。")
+    running = st.session_state.model_process is not None
+    if st.button("執行分析", type="primary", width="stretch", disabled=running or not PIPELINE_SCRIPT.is_file()):
+        if start_model_process(make_command(analysis_type, market, top_n), analysis_type):
             st.rerun()
+
+    phase = st.session_state.model_phase
+    status = st.session_state.last_status
+    if running:
+        if phase == "monte_carlo":
+            st.info("回測已完成，正在執行蒙地卡羅模擬。")
+        elif phase == "train":
+            st.info("正在執行多股票排名分析。")
+        st.button("停止分析", width="stretch", on_click=stop_model_process)
+    elif status == "回測沒有淨值結果":
+        st.error("回測未產生淨值結果，無法開始蒙地卡羅模擬。")
+    elif status == "執行失敗":
+        if phase == "monte_carlo":
+            st.error("回測已完成，蒙地卡羅模擬未完成。")
+        else:
+            st.error("分析未完成，請再試一次。")
+    elif status == "執行成功":
+        st.success("回測與蒙地卡羅模擬已完成。" if phase == "monte_carlo" else "分析已完成。")
+    elif status == "已停止":
+        st.info("分析已停止。")
+    if st.button("重新整理結果", width="stretch"):
+        st.rerun()
 
 
 st.set_page_config(page_title=PAGE_TITLE, page_icon="📈", layout="wide", initial_sidebar_state="auto")
 inject_css()
-render_update_controls()
+with st.sidebar:
+    render_update_controls()
 st.markdown(f'<div class="dashboard-header"><h1>{PAGE_TITLE}</h1></div>', unsafe_allow_html=True)
 decision_tab, model_tab, portfolio_tab = st.tabs(["決策建議", "模型表現", "績效組合"])
 
