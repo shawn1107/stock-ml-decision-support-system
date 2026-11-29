@@ -1,6 +1,6 @@
 """Monte Carlo 區塊拔靴法（block bootstrap）＋ Holm 多重檢定校正。
 
-輸入：portfolio_equity_curve_*.csv（含 total_equity、taiex_equity、top30_equity、tsmc_equity、market_close）
+輸入：portfolio_equity_curve_*.csv（含 total_equity、taiex_equity、top30_equity、etf_0050_equity、market_close）
 輸出：每個比較對象的超額日報酬檢定、Sharpe 差檢定、本策略績效信賴區間。
 
 做法說明
@@ -76,7 +76,10 @@ def main() -> None:
         bench["固定平均曝險 TAIEX"] = float(w.mean()) * taiex
     if "top30_equity" in ec:
         bench["Top30 等權持有"] = ec["top30_equity"].pct_change().fillna(0).to_numpy()[1:]
-    if "tsmc_equity" in ec:
+    if "etf_0050_equity" in ec:
+        if ec["etf_0050_equity"].notna().all():
+            bench["0050 買進持有（含息）"] = ec["etf_0050_equity"].pct_change().to_numpy()[1:]
+    elif "tsmc_equity" in ec:
         bench["2330 買進持有"] = ec["tsmc_equity"].pct_change().fillna(0).to_numpy()[1:]
 
     rng = np.random.default_rng(args.seed)

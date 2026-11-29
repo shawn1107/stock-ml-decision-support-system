@@ -2,6 +2,7 @@
 用法：python run_variant.py --fixes pivot,elig,cost -- <Pipeline_clean 參數>
 """
 import sys, os
+from dataclasses import replace
 sys.path.insert(0, os.getcwd())
 argv = sys.argv[1:]
 sep = argv.index("--")
@@ -71,5 +72,14 @@ if "--algo" in opts:
     _eng.build_model_pipeline = _build
     print(f"[variant] algo={algo}", flush=True)
 import Pipeline_clean
+
+_run_backtest_mode = Pipeline_clean.run_backtest_mode
+
+
+def _run_eligibility_variant(config, **kwargs):
+    return _run_backtest_mode(replace(config, use_symbol_eligibility_filter=True), **kwargs)
+
+
+Pipeline_clean.run_backtest_mode = _run_eligibility_variant
 sys.argv = ["Pipeline_clean.py"] + rest
 Pipeline_clean.main()

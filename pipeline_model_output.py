@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pipeline_model_core import *
+from pipeline_entry_rules import ENTRY_FINAL_SCORE_MIN
 
 def prepare_single_stock_feature_data(config: PipelineConfig) -> pd.DataFrame:
     print("\nSingle diagnostic Step 1/5：抓取與清理股價資料")
@@ -402,6 +403,21 @@ def print_model_validation_body(summary, is_multi_stock: bool = False) -> None:
         print(f"Top5 Lift：{format_validation_metric(top5_lift)}")
         print(f"Top10 Lift：{format_validation_metric(top10_lift)}")
         print(f"Long-Short Spread：{format_validation_metric(long_short_spread)}")
+        ranking_baseline_name = get_summary_value(summary, "ranking_baseline_name", default=None)
+        if ranking_baseline_name:
+            baseline_description = {
+                "volatility_20d": "20 日波動度由低到高",
+                "relative_return_20d": "20 日相對報酬由高到低",
+            }[ranking_baseline_name]
+            baseline_ic = get_summary_value(summary, "ranking_baseline_spearman_corr", default=np.nan)
+            baseline_lift = get_summary_value(summary, "ranking_baseline_top5_lift", default=np.nan)
+            delta_ic = get_summary_value(summary, "ranking_delta_spearman_corr", default=np.nan)
+            delta_lift = get_summary_value(summary, "ranking_delta_top5_lift", default=np.nan)
+            print(f"排序基準（{baseline_description}）")
+            print(f"基準 Rank IC：{format_validation_metric(baseline_ic)}")
+            print(f"基準 Top5 Lift：{format_validation_metric(baseline_lift)}")
+            print(f"同日同股票的模型減基準 Rank IC：{format_validation_metric(delta_ic)}")
+            print(f"同日同股票的模型減基準 Top5 Lift：{format_validation_metric(delta_lift)}")
     print()
     print("【模型表現解讀】")
     print(build_baseline_comparison_text(mae, rmse, baseline_mae, baseline_rmse))
@@ -752,12 +768,12 @@ def print_final_investment_decision(output_df: pd.DataFrame, config: PipelineCon
     _sim_rr_str = f"{_sim_rr1:.2f}" if pd.notna(_sim_rr1) else "N/A"
     print(f"條件4 R/R 門檻（≥ 1.5）   [{_ok(_sim_rr_ok)}]  entry_rr_1 = {_sim_rr_str}")
 
-    # 條件 5：分數門檻（final_decision_score ≥ 0.55 或 entry_plan_override）
+    # 條件 5：分數門檻（final_decision_score 達門檻或 entry_plan_override）
     _sim_override  = bool(latest_row.get("entry_plan_override", False))
-    _sim_score_ok  = bool(_sim_override or (pd.notna(_sim_score) and _sim_score >= 0.55))
+    _sim_score_ok  = bool(_sim_override or (pd.notna(_sim_score) and _sim_score >= ENTRY_FINAL_SCORE_MIN))
     _sim_score_str = f"{_sim_score:.2f}" if pd.notna(_sim_score) else "N/A"
     _sim_ov_note   = " + entry_plan_override=True" if _sim_override else ""
-    print(f"條件5 分數門檻（≥ 0.55）  [{_ok(_sim_score_ok)}]  final_decision_score = {_sim_score_str}{_sim_ov_note}")
+    print(f"條件5 分數門檻（≥ {ENTRY_FINAL_SCORE_MIN:.2f}）  [{_ok(_sim_score_ok)}]  final_decision_score = {_sim_score_str}{_sim_ov_note}")
 
     # 綜合結果
     _sim_all    = [_sim_market_ok, _sim_supp_ok, _sim_stop_ok, _sim_rr_ok, _sim_score_ok]
@@ -1875,7 +1891,7 @@ def build_dual_model_summary(
         "diagnostic_scope": config.diagnostic_scope,
         "feature_set": "selected_v2",
         "model_type": "extra_trees",
-        "model_profile": "medium",
+        "model_profile": config.model_profile,
         "safety_target_col": f"target_safety_{config.horizon}d_cs_rank",
         "return_target_col": f"target_return_{config.horizon}d_cs_rank",
         "oos_rows": len(output_df),
@@ -1974,7 +1990,6 @@ def run_dual_model_diagnostic(config: PipelineConfig, top_n: int = 30) -> tuple[
         config,
         feature_set="selected_v2",
         model_type="extra_trees",
-        model_profile="medium",
         target_col=safety_target_col,
     )
 
@@ -1988,7 +2003,7 @@ def run_dual_model_diagnostic(config: PipelineConfig, top_n: int = 30) -> tuple[
         print(f"top_n={top_n}")
     print("feature_set=selected_v2")
     print("model_type=extra_trees")
-    print("model_profile=medium")
+    print(f"model_profile={dual_config.model_profile}")
     print(f"safety_target_col={safety_target_col}")
     print(f"return_target_col={return_target_col}")
     print(f"{abs_drawdown_safety_col} is kept as a diagnostic field, not a main model target.")
@@ -2031,14 +2046,14 @@ def run_dual_model_diagnostic(config: PipelineConfig, top_n: int = 30) -> tuple[
             numeric_features=numeric_features,
             categorical_features=categorical_features,
             random_state=dual_config.random_state + fold_no,
-            model_profile="medium",
+            model_profile=dual_config.model_profile,
             model_type="extra_trees",
         )
         return_model = build_model_pipeline(
             numeric_features=numeric_features,
             categorical_features=categorical_features,
             random_state=dual_config.random_state + 1000 + fold_no,
-            model_profile="medium",
+            model_profile=dual_config.model_profile,
             model_type="extra_trees",
         )
         safety_model.fit(X_train, y_safety.iloc[train_idx])
@@ -3976,7 +3991,6 @@ def build_shared_common_model_config(base_config: PipelineConfig) -> PipelineCon
         stock_no="ALL",
         feature_set="selected_v2",
         model_type="extra_trees",
-        model_profile="medium",
         target_col=safety_target_col,
     )
 
@@ -5596,7 +5610,7 @@ def run_target_score_comparison_experiment(
     print("\nCurrent recommended baseline:")
     print("feature_set = selected_v2")
     print("model_type = extra_trees")
-    print("model_profile = medium")
+    print(f"model_profile = {CONFIG.model_profile}")
     print("\nRecommended target experiment:")
     print("1. target_score_v2")
     print("2. target_return_10d_cs_rank")
@@ -5744,6 +5758,9 @@ def run_experiment_from_processed_data(base_config: PipelineConfig, input_data_p
     combined_data = combined_data.dropna(subset=["date"]).sort_values(
         ["date", "symbol"] if "symbol" in combined_data.columns else ["date"]
     ).reset_index(drop=True)
+    horizon = base_config.horizon
+    if {f"future_return_{horizon}d", f"future_drawdown_{horizon}d"}.issubset(combined_data.columns):
+        combined_data = add_low_subjective_targets(combined_data, horizon=horizon)
     combined_data = add_structural_features(combined_data)
     combined_data = add_stock_level_context_features(combined_data, base_config)
     combined_data = add_cross_sectional_pool_features(combined_data)

@@ -39,6 +39,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
@@ -160,7 +161,7 @@ class PipelineConfig:
     backtest_return_20d_top_add_pct: float = 0.30
     backtest_return_20d_top_strict_pct: float = 0.20
     use_return_20d: bool = True   # 是否啟用 20 日報酬輔助分數（return_20d_score）
-    use_symbol_eligibility_filter: bool = True
+    use_symbol_eligibility_filter: bool = False
     eligibility_window_months: int = 6
     exclude_eligibility_window_from_official_backtest: bool = True
 
@@ -601,6 +602,61 @@ def fetch_twse_month_raw(stock_no: str, dt: datetime) -> pd.DataFrame:
     date_yyyymm01 = get_month_start_str(dt)
     data = request_twse_month_json(stock_no, date_yyyymm01)
     return pd.DataFrame(data["data"], columns=data["fields"])
+
+
+def get_0050_adjusted_close() -> pd.Series:
+    """直接取得 0050.TW 含分割和配息調整的日收盤價，供買進持有基準使用。"""
+    cache_path = RAW_DATA_DIR / "TWSE_0050_yahoo_adjusted_close.csv"
+    if not is_offline_as_of_mode():
+        try:
+            market_tz = "Asia/Taipei"
+            # 明確指定起迄日期，Yahoo 的 range=max 可能回傳月線。
+            start = pd.Timestamp("2003-06-01", tz=market_tz)
+            end = pd.Timestamp.now(tz=market_tz).normalize() + pd.Timedelta(days=1)
+            response = SESSION.get(
+                "https://query1.finance.yahoo.com/v8/finance/chart/0050.TW",
+                params={"period1": int(start.timestamp()), "period2": int(end.timestamp()), "interval": "1d"},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=20,
+            )
+            response.raise_for_status()
+            result = response.json()["chart"]["result"][0]
+            if result["meta"]["dataGranularity"] != "1d":
+                raise ValueError("0050 行情來源未回傳日線")
+            dates = (
+                pd.to_datetime(result["timestamp"], unit="s", utc=True)
+                .tz_convert(market_tz).tz_localize(None).normalize()
+            )
+            prices = pd.DataFrame({
+                "date": dates,
+                "adj_close": result["indicators"]["adjclose"][0]["adjclose"],
+            })
+            # Yahoo 在停牌期間可能重複刊載前一交易日的收盤價。
+            volume = pd.Series(result["indicators"]["quote"][0]["volume"])
+            adj_close = pd.to_numeric(prices["adj_close"], errors="coerce")
+            prices["adj_close"] = adj_close.where(volume.gt(0) & np.isfinite(adj_close) & adj_close.gt(0))
+            prices = prices.drop_duplicates("date", keep="last")
+            if not prices["adj_close"].notna().any():
+                raise ValueError("0050 沒有有效的還原收盤價")
+        except (requests.RequestException, KeyError, IndexError, TypeError, ValueError) as exc:
+            if not cache_path.exists():
+                raise
+            print(f"WARNING: 0050 行情下載失敗，改讀本地還原收盤價快取：{exc}")
+        else:
+            temp_path = cache_path.with_suffix(f".{uuid4().hex}.tmp")
+            try:
+                prices.to_csv(temp_path, index=False)
+                temp_path.replace(cache_path)
+            except OSError as exc:
+                print(f"WARNING: 0050 還原收盤價快取寫入失敗：{exc}")
+            finally:
+                temp_path.unlink(missing_ok=True)
+            return prices.set_index("date")["adj_close"].sort_index()
+
+    if not cache_path.exists():
+        raise FileNotFoundError(f"找不到 0050 還原收盤價快取：{cache_path}")
+    prices = pd.read_csv(cache_path, parse_dates=["date"])
+    return _clip_to_as_of(prices).set_index("date")["adj_close"].sort_index()
 
 
 # ============================================================
@@ -1130,6 +1186,52 @@ def fetch_combined_top_turnover_stocks(limit: int = 30) -> pd.DataFrame:
         print(f"{idx + 1:>2}. {row['stock_name']} {row['symbol']}（{tag}）成交金額 {int(row['today_turnover']):,}")
     print(f"已存成股票池檔案（可用 --pool-csv 重現）：{path}")
     return combined
+
+
+def fetch_backtest_stock_pool(years: int, limit: int = 30) -> pd.DataFrame:
+    """Select the fixed pool using turnover on or before the history cutoff."""
+    if REPRO_SETTINGS.get("pool_csv"):
+        return read_fixed_stock_pool(limit=limit)
+    cutoff = get_reference_today() - pd.DateOffset(years=years)
+    if is_offline_as_of_mode():
+        raise ValueError(f"--as-of 搭配投組回測時，請用 --pool-csv 提供 {cutoff.date()} 或之前最近交易日的成交金額排行。")
+
+    from tools.build_pit_pool import fetch_day
+
+    include_otc = OTC_SETTINGS.get("include_otc", False)
+    for offset in range(11):
+        day = (cutoff - pd.Timedelta(days=offset)).to_pydatetime()
+        if day.weekday() >= 5:
+            continue
+
+        try:
+            daily = fetch_day(day)
+        except requests.RequestException as exc:
+            raise RuntimeError(f"無法取得 {day.date()} 的上市成交金額排行。可用 --pool-csv 提供該歷史時點的股票池。") from exc
+        if daily.empty:
+            continue
+        quotes = pd.DataFrame({
+            "symbol": daily["證券代號"],
+            "stock_name": daily["證券名稱"],
+            "today_turnover": daily["成交金額"].map(clean_numeric),
+            "market": "TWSE",
+        })
+        if include_otc:
+            try:
+                otc_quotes = fetch_tpex_daily_quotes(day)
+            except requests.RequestException as exc:
+                raise RuntimeError(f"無法取得 {day.date()} 的上櫃成交金額排行。可用 --pool-csv 提供該歷史時點的合併股票池。") from exc
+            if otc_quotes.empty:
+                raise ValueError(f"找不到 {day.date()} 的上櫃成交金額資料，無法建立當日上市＋上櫃排行。")
+            quotes = pd.concat([quotes, otc_quotes], ignore_index=True)
+
+        pool = normalize_top_turnover_stock_list(quotes[quotes["today_turnover"] > 0], limit=limit)
+        if len(pool) < limit:
+            raise ValueError(f"{day.date()} 只有 {len(pool)} 檔有效成交金額資料，無法建立 Top {limit} 股票池。")
+        print(f"行情起點 {cutoff.date()}，固定股票池採用 {day.date()} 的成交金額前 {len(pool)} 檔。")
+        return pool
+
+    raise ValueError(f"找不到 {cutoff.date()} 或之前 10 日內的成交金額排行。")
 
 
 def fetch_twse_top_volume_stocks(limit: int = 30) -> pd.DataFrame:

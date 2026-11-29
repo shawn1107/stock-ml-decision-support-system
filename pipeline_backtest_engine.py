@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pipeline_model_core import *
+from pipeline_entry_rules import ENTRY_FINAL_SCORE_MIN
 
 def _add_return_20d_score_daily_rank(df: pd.DataFrame) -> pd.DataFrame:
     """Add cross-sectional daily rank for return_20d_score; higher is stronger."""
@@ -202,7 +203,7 @@ def generate_backtest_history(
     if safety_target_col not in model_df.columns or return_target_col not in model_df.columns:
         raise ValueError(f"回測需要 {safety_target_col} 和 {return_target_col}")
 
-    valid_mask = model_df[feature_cols + [safety_target_col]].notna().all(axis=1)
+    valid_mask = model_df[feature_cols + [safety_target_col, return_target_col]].notna().all(axis=1)
     model_df = model_df[valid_mask].reset_index(drop=True)
 
     X          = model_df[feature_cols]
@@ -340,7 +341,7 @@ def generate_oos_predictions_for_backtest(
         numeric_features_20d = list(dict.fromkeys(numeric_features + midterm_features))
         feature_cols_20d      = list(dict.fromkeys(numeric_features_20d + categorical_features))
 
-    valid_mask = work[feature_cols + [safety_target_col]].notna().all(axis=1)
+    valid_mask = work[feature_cols + [safety_target_col, return_target_col]].notna().all(axis=1)
     model_df = work[valid_mask].reset_index(drop=True)
 
     X        = model_df[feature_cols]
@@ -557,7 +558,7 @@ def run_backtest(
         slp  = pd.to_numeric(df["entry_stop_loss_price"], errors="coerce")
         spct = pd.to_numeric(df["entry_stop_loss_pct"],   errors="coerce")
         rr1  = pd.to_numeric(df["entry_rr_1"],            errors="coerce")
-        trig  = overrides | (scores >= 0.55)
+        trig  = overrides | (scores >= ENTRY_FINAL_SCORE_MIN)
         in_z  = (cl2 >= zl2) & (cl2 <= zh2) & cl2.notna() & zl2.notna() & zh2.notna()
         sl_ok = slp.notna() & (slp > 0)
         sp_ok = spct.notna() & (spct >= 0.015) & (spct <= 0.08)   # dynamic floor ≈ 0.015
@@ -832,7 +833,7 @@ def run_backtest(
                 zone_high = _f(row, "support_entry_zone_high")
                 close     = _f(row, "close")
 
-                if not (override or score >= 0.55):
+                if not (override or score >= ENTRY_FINAL_SCORE_MIN):
                     continue
                 if not (pd.notna(zone_low) and pd.notna(zone_high)
                         and pd.notna(close) and zone_low <= close <= zone_high):
@@ -1098,7 +1099,7 @@ def run_portfolio_backtest(
         atr_pct = _atr_pct_for_entry(row, close)
 
         trend_ok = bool(
-            pd.notna(score) and score >= 0.55
+            pd.notna(score) and score >= ENTRY_FINAL_SCORE_MIN
             and pd.notna(close) and close > 0
             and _close_above_ma(row, close, "ma20", "ma20_distance")
             and _close_above_ma(row, close, "ma60", "ma60_distance")
@@ -1321,7 +1322,7 @@ def run_portfolio_backtest(
             override = bool(override_raw) if pd.notna(override_raw) else False
         except (TypeError, ValueError):
             override = False
-        return bool(override or score >= 0.55), score, override
+        return bool(override or score >= ENTRY_FINAL_SCORE_MIN), score, override
 
     def _entry_support_reason(
         row,
@@ -2392,7 +2393,7 @@ def run_portfolio_backtest(
                 zone_high = _f(row, "support_entry_zone_high")
                 close     = _f(row, "close")
 
-                if not (override or score >= 0.55):
+                if not (override or score >= ENTRY_FINAL_SCORE_MIN):
                     continue
                 # 獲利出場冷卻期：期間內不接受同標的新進場
                 if sym in profit_exit_cooldowns and current_date <= profit_exit_cooldowns[sym]:

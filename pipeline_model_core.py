@@ -130,20 +130,28 @@ def add_low_subjective_targets(df: pd.DataFrame, horizon: int = 10) -> pd.DataFr
         print("WARNING: symbol column missing; absolute drawdown safety target uses global percentile fallback.")
         out[target_abs_drawdown_safety_col] = percentile_safety_rank(out[target_downside_risk_col])
 
+    # Safety uses only drops below today's close, including zero for no drop.
+    rank_inputs = pd.DataFrame({
+        "dd": (-future_drawdown.replace([np.inf, -np.inf], np.nan)).clip(lower=0),
+        "return": future_return.replace([np.inf, -np.inf], np.nan),
+    })
     if "date" in out.columns:
         out["date"] = pd.to_datetime(out["date"], errors="coerce")
-        out[f"target_return_{horizon}d_cs_rank"] = (
-            out.groupby("date")[f"target_return_{horizon}d"].rank(pct=True)
-        )
+        daily = rank_inputs.groupby(out["date"])
+        ranks = daily.rank(method="average", ascending=False)
+        counts = daily.transform("count")
         out[f"target_downside_risk_{horizon}d_cs_rank"] = (
-            out.groupby("date")[f"target_downside_risk_{horizon}d"].rank(pct=True)
+            downside_risk.groupby(out["date"]).rank(pct=True)
         )
     else:
         print("WARNING: date column missing; low-subjective cross-sectional target ranks use global rank fallback.")
-        out[f"target_return_{horizon}d_cs_rank"] = out[f"target_return_{horizon}d"].rank(pct=True)
-        out[f"target_downside_risk_{horizon}d_cs_rank"] = out[f"target_downside_risk_{horizon}d"].rank(pct=True)
+        ranks = rank_inputs.rank(method="average", ascending=False)
+        counts = rank_inputs.count()
+        out[f"target_downside_risk_{horizon}d_cs_rank"] = downside_risk.rank(pct=True)
 
-    out[f"target_safety_{horizon}d_cs_rank"] = 1 - out[f"target_downside_risk_{horizon}d_cs_rank"]
+    denominator = counts.where(counts > 1) - 1
+    out[f"target_safety_{horizon}d_cs_rank"] = (ranks["dd"] - 1) / denominator["dd"]
+    out[f"target_return_{horizon}d_cs_rank"] = (counts["return"] - ranks["return"]) / denominator["return"]
 
     rar = future_return / (downside_risk + 1e-6)
     rar = rar.replace([np.inf, -np.inf], np.nan)
@@ -1421,31 +1429,20 @@ def build_walk_forward_splits_by_date(
     return splits
 
 
-def calculate_ranking_metrics(
+def calculate_daily_ranking_metrics(
     validation_dates: pd.Series,
     y_true,
     y_pred,
-) -> dict:
+) -> pd.DataFrame:
     ranking_df = pd.DataFrame({
         "date": pd.to_datetime(validation_dates).to_numpy(),
         "y_true": np.asarray(y_true, dtype=float),
         "y_pred": np.asarray(y_pred, dtype=float),
     }).dropna(subset=["date", "y_true", "y_pred"])
 
-    if ranking_df.empty:
-        return {
-            "spearman_corr": np.nan,
-            "top5_realized_mean": np.nan,
-            "all_realized_mean": np.nan,
-            "top5_lift": np.nan,
-            "top10_realized_mean": np.nan,
-            "top10_lift": np.nan,
-            "long_short_spread": np.nan,
-        }
-
     daily_rows = []
 
-    for _, day_df in ranking_df.groupby("date"):
+    for date, day_df in ranking_df.groupby("date"):
         day_df = day_df.sort_values("y_pred", ascending=False).reset_index(drop=True)
         n = len(day_df)
         all_mean = day_df["y_true"].mean()
@@ -1470,6 +1467,7 @@ def calculate_ranking_metrics(
             long_short_spread = long_mean - short_mean
 
         daily_rows.append({
+            "date": date,
             "spearman_corr": spearman_corr,
             "top5_realized_mean": top5_mean,
             "all_realized_mean": all_mean,
@@ -1479,16 +1477,14 @@ def calculate_ranking_metrics(
             "long_short_spread": long_short_spread,
         })
 
-    daily_metrics = pd.DataFrame(daily_rows)
-    return {
-        "spearman_corr": daily_metrics["spearman_corr"].mean(),
-        "top5_realized_mean": daily_metrics["top5_realized_mean"].mean(),
-        "all_realized_mean": daily_metrics["all_realized_mean"].mean(),
-        "top5_lift": daily_metrics["top5_lift"].mean(),
-        "top10_realized_mean": daily_metrics["top10_realized_mean"].mean(),
-        "top10_lift": daily_metrics["top10_lift"].mean(),
-        "long_short_spread": daily_metrics["long_short_spread"].mean(),
-    }
+    return pd.DataFrame(daily_rows, columns=[
+        "date", "spearman_corr", "top5_realized_mean", "all_realized_mean", "top5_lift",
+        "top10_realized_mean", "top10_lift", "long_short_spread",
+    ]).set_index("date")
+
+
+def calculate_ranking_metrics(validation_dates: pd.Series, y_true, y_pred) -> dict:
+    return calculate_daily_ranking_metrics(validation_dates, y_true, y_pred).mean().to_dict()
 
 
 def summarize_distribution(series: pd.Series, prefix: str) -> dict:
@@ -1845,6 +1841,7 @@ def walk_forward_validate(
     model_profile: str = "conservative",
     model_type: str = "random_forest",
     n_splits: int = 8,
+    ranking_baseline: Optional[pd.Series] = None,
 ) -> tuple[dict, pd.DataFrame]:
     splits = build_walk_forward_splits_by_date(
         model_df=model_df,
@@ -1903,11 +1900,25 @@ def walk_forward_validate(
         baseline_mae = mean_absolute_error(y_test, baseline_pred)
         baseline_rmse = mean_squared_error(y_test, baseline_pred) ** 0.5
         baseline_r2 = safe_r2(y_test, baseline_pred)
-        ranking_metrics = calculate_ranking_metrics(
-            validation_dates=model_df.iloc[test_idx]["date"],
-            y_true=y_test,
-            y_pred=y_pred,
-        )
+        validation_dates = model_df.iloc[test_idx]["date"]
+        daily_ranking = calculate_daily_ranking_metrics(validation_dates, y_test, y_pred)
+        ranking_metrics = daily_ranking.mean().to_dict()
+        ranking_comparison = {}
+        if ranking_baseline is not None:
+            baseline_scores = ranking_baseline.iloc[test_idx].to_numpy(dtype=float)
+            comparable = np.isfinite(baseline_scores) & np.isfinite(y_pred)
+            daily_model = daily_ranking if comparable.all() else calculate_daily_ranking_metrics(
+                validation_dates.iloc[comparable], y_test.iloc[comparable], y_pred[comparable]
+            )
+            daily_baseline = calculate_daily_ranking_metrics(
+                validation_dates.iloc[comparable], y_test.iloc[comparable], baseline_scores[comparable]
+            )
+            for metric in ("spearman_corr", "top5_lift"):
+                difference = daily_model[metric] - daily_baseline[metric]
+                ranking_comparison[f"ranking_baseline_{metric}"] = (
+                    daily_baseline[metric].where(difference.notna()).mean()
+                )
+                ranking_comparison[f"ranking_delta_{metric}"] = difference.mean()
         fold_context = pd.DataFrame({
             "target": y_test.to_numpy(dtype=float),
             "prediction": np.asarray(y_pred, dtype=float),
@@ -1985,6 +1996,7 @@ def walk_forward_validate(
             "top10_realized_mean": ranking_metrics["top10_realized_mean"],
             "top10_lift": ranking_metrics["top10_lift"],
             "long_short_spread": ranking_metrics["long_short_spread"],
+            **ranking_comparison,
             **fold_distribution,
         })
 
@@ -2040,6 +2052,9 @@ def walk_forward_validate(
         "top10_lift": summary_top10_lift,
         "long_short_spread": summary_long_short_spread,
     }
+    for key in fold_metrics_df.columns:
+        if key.startswith(("ranking_baseline_", "ranking_delta_")):
+            metrics[key] = fold_metrics_df[key].mean()
 
     return metrics, pd.DataFrame(fold_rows)
 
@@ -2104,6 +2119,10 @@ def train_model(
         if col in work.columns:
             work[col] = pd.to_numeric(work[col], errors="coerce")
 
+    ranking_baseline_col, ranking_baseline_direction = {
+        f"target_safety_{config.horizon}d_cs_rank": ("volatility_20d", -1),
+        f"target_return_{config.horizon}d_cs_rank": ("relative_return_20d", 1),
+    }.get(target_col, (None, 1))
     diagnostic_cols = [
         f"future_max_high_{config.horizon}d",
         f"future_min_low_{config.horizon}d",
@@ -2116,6 +2135,7 @@ def train_model(
         "future_risk_reward",
         f"risk_adjusted_return_{config.horizon}d",
         f"target_score_raw_{config.horizon}d",
+        ranking_baseline_col,
     ]
     base_cols = [
         col for col in [
@@ -2232,6 +2252,11 @@ def train_model(
         print("被保留但未進模型的原始指標欄位：")
         print(retained_raw_excluded_features)
 
+    ranking_baseline = None
+    if ranking_baseline_col in model_df.columns:
+        ranking_baseline = (
+            pd.to_numeric(model_df[ranking_baseline_col], errors="coerce") * ranking_baseline_direction
+        )
     validation_metrics, validation_report = walk_forward_validate(
         model_df=model_df,
         X=X,
@@ -2242,6 +2267,7 @@ def train_model(
         model_profile=config.model_profile,
         model_type=config.model_type,
         n_splits=8,
+        ranking_baseline=ranking_baseline,
     )
     target_score_diagnostics = build_target_score_diagnostic_report(
         model_df=model_df,
@@ -2305,6 +2331,11 @@ def train_model(
         "top10_realized_mean": validation_metrics["top10_realized_mean"],
         "top10_lift": validation_metrics["top10_lift"],
         "long_short_spread": validation_metrics["long_short_spread"],
+        **{
+            key: value for key, value in validation_metrics.items()
+            if key.startswith(("ranking_baseline_", "ranking_delta_"))
+        },
+        "ranking_baseline_name": ranking_baseline_col if ranking_baseline is not None else None,
         "walk_forward_report": validation_report,
         "target_score_diagnostics": target_score_diagnostics,
         "feature_importance_report": feature_importance_report,

@@ -241,7 +241,7 @@ def main() -> None:
     parser.add_argument("--input-data", default=None)
     parser.add_argument("--feature-set", choices=FEATURE_SET_CHOICES, default="selected_v2")
     parser.add_argument("--model-type", choices=MODEL_TYPE_CHOICES, default="extra_trees")
-    parser.add_argument("--model-profile", choices=MODEL_PROFILE_CHOICES, default="medium")
+    parser.add_argument("--model-profile", choices=MODEL_PROFILE_CHOICES, default=CONFIG.model_profile)
     parser.add_argument("--diagnostic-scope", choices=DIAGNOSTIC_SCOPE_CHOICES, default="common")
     parser.add_argument("--display-mode", choices=DISPLAY_MODE_CHOICES, default="presentation")
     parser.add_argument("--target-col", default="target_safety_10d_cs_rank")
@@ -386,7 +386,7 @@ def main() -> None:
         args.diagnostic_scope = "common"
         args.feature_set = "selected_v2"
         args.model_type = "extra_trees"
-        args.model_profile = "medium"
+        args.model_profile = CONFIG.model_profile
         args.target_col = "target_safety_10d_cs_rank"
         args.display_mode = "presentation"
 
@@ -575,7 +575,8 @@ def main() -> None:
             print(f"{sym} 判別為{'上櫃' if mkt == 'TPEX' else '上市'}股票；共同模型股票池沿用成交金額排行，大盤過濾使用加權指數。")
         else:
             set_include_otc(True)
-            print("股票池改為上市＋上櫃合併，依當日成交金額排行。")
+            ranking_day = "行情起點" if args.mode == "backtest" else "當日"
+            print(f"股票池改為上市＋上櫃合併，依{ranking_day}成交金額排行。")
         config = _replace(config, market="TWSE")
 
     if args.mode == "target_compare":

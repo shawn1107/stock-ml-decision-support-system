@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pipeline_model_output import *
 from pipeline_backtest_engine import *
+from pipeline_data import fetch_backtest_stock_pool, get_0050_adjusted_close
 
 def aggregate_trades_by_entry(trade_log: pd.DataFrame) -> pd.DataFrame:
     """
@@ -978,23 +979,22 @@ def build_benchmark_equity_curves(
     all_stock_signals: dict[str, pd.DataFrame],
     target_dates: pd.Series,
     initial_capital: float,
-    tsmc_symbol: str = "2330",
 ) -> tuple[pd.DataFrame, dict]:
     """
     建立三種 Benchmark 的每日淨值曲線（對齊至 target_dates，與 Portfolio 回測使用同一組交易日）：
       1. TAIEX 買進持有
       2. Top N 等權買進持有（all_stock_signals 內所有股票，回測起始日等權買入）
-      3. 2330 買進持有
+      3. 0050 買進持有
 
     Returns:
-        (benchmark_df[date, taiex_equity, top30_equity, tsmc_equity], metrics_dict)
-        metrics_dict = {"taiex": {...}, "top30": {...}, "tsmc": {...}}
+        (benchmark_df[date, taiex_equity, top30_equity, etf_0050_equity], metrics_dict)
+        metrics_dict = {"taiex": {...}, "top30": {...}, "etf_0050": {...}}
     """
     target_dates = (
         pd.to_datetime(pd.Series(target_dates), errors="coerce")
         .dropna().drop_duplicates().sort_values().reset_index(drop=True)
     )
-    empty_df = pd.DataFrame(columns=["date", "taiex_equity", "top30_equity", "tsmc_equity"])
+    empty_df = pd.DataFrame(columns=["date", "taiex_equity", "top30_equity", "etf_0050_equity"])
     if target_dates.empty:
         return empty_df, {}
 
@@ -1051,40 +1051,33 @@ def build_benchmark_equity_curves(
     else:
         top30_equity = pd.Series(np.nan, index=range(len(target_dates)))
 
-    # ── Benchmark 3：2330 買進持有 ────────────────────────────────────
-    tsmc_df = None
-    sig_tsmc = (all_stock_signals or {}).get(tsmc_symbol)
-    if sig_tsmc is not None and not sig_tsmc.empty and "close" in sig_tsmc.columns:
-        tsmc_df = sig_tsmc[["date", "close"]].copy()
-    else:
-        try:
-            tsmc_config = replace(config, stock_no=tsmc_symbol)
-            raw_tsmc = get_last_n_years_trading_data(tsmc_config)
-            if raw_tsmc is not None and not raw_tsmc.empty and "close" in raw_tsmc.columns:
-                tsmc_df = raw_tsmc[["date", "close"]].copy()
-        except Exception as exc:
-            print(f"WARNING: 無法取得 {tsmc_symbol} 價格資料作為 Benchmark：{exc}")
-
-    tsmc_equity = pd.Series(np.nan, index=range(len(target_dates)))
-    if tsmc_df is not None and not tsmc_df.empty:
-        tsmc_df["date"] = pd.to_datetime(tsmc_df["date"], errors="coerce")
-        tsmc_df = tsmc_df.dropna(subset=["date"])
-        tsmc_series = _reindex_ffill(tsmc_df, "close").reset_index(drop=True)
-        base_price = tsmc_series.iloc[0] if tsmc_series.notna().any() else np.nan
-        if pd.notna(base_price) and base_price:
-            tsmc_equity = initial_capital * (tsmc_series / base_price)
+    # 0050 使用含息還原收盤價。停牌日期沿用上一筆淨值，首次可成交前保留現金。
+    etf_0050_equity = pd.Series(np.nan, index=range(len(target_dates)))
+    try:
+        adjusted_close = get_0050_adjusted_close()
+        if (adjusted_close.empty or target_dates.iloc[0] < adjusted_close.index.min()
+                or target_dates.iloc[-1] > adjusted_close.index.max()):
+            raise ValueError("還原收盤價未涵蓋回測期間")
+        trade_prices = adjusted_close.loc[target_dates.iloc[0]:target_dates.iloc[-1]].dropna()
+        if trade_prices.empty:
+            raise ValueError("回測期間沒有可成交的 0050 收盤價")
+        aligned_prices = trade_prices.reindex(pd.DatetimeIndex(target_dates), method="ffill")
+        base_price = trade_prices.iloc[0]
+        etf_0050_equity = (initial_capital * (aligned_prices / base_price).fillna(1.0)).reset_index(drop=True)
+    except Exception as exc:
+        print(f"WARNING: 無法計算 0050 買進持有 Benchmark：{exc}")
 
     benchmark_df = pd.DataFrame({
-        "date":          target_dates.to_numpy(),
-        "taiex_equity":  taiex_equity.to_numpy(),
-        "top30_equity":  top30_equity.to_numpy(),
-        "tsmc_equity":   tsmc_equity.to_numpy(),
+        "date": target_dates.to_numpy(),
+        "taiex_equity": taiex_equity.to_numpy(),
+        "top30_equity": top30_equity.to_numpy(),
+        "etf_0050_equity": etf_0050_equity.to_numpy(),
     })
 
     metrics = {
         "taiex": _buy_hold_metrics_from_equity(taiex_equity, target_dates),
         "top30": _buy_hold_metrics_from_equity(top30_equity, target_dates),
-        "tsmc":  _buy_hold_metrics_from_equity(tsmc_equity, target_dates),
+        "etf_0050": _buy_hold_metrics_from_equity(etf_0050_equity, target_dates),
     }
     return benchmark_df, metrics
 
@@ -1097,7 +1090,7 @@ def print_strategy_vs_benchmark_report(
     s     = strategy_metrics or {}
     taiex = (benchmark_metrics or {}).get("taiex", {}) or {}
     top30 = (benchmark_metrics or {}).get("top30", {}) or {}
-    tsmc  = (benchmark_metrics or {}).get("tsmc", {}) or {}
+    etf_0050 = (benchmark_metrics or {}).get("etf_0050", {}) or {}
 
     def _g(d: dict, key: str) -> float:
         v = d.get(key, np.nan)
@@ -1121,22 +1114,22 @@ def print_strategy_vs_benchmark_report(
     top30_sharpe = _g(top30, "sharpe_ratio")
     top30_calmar = _g(top30, "calmar_ratio")
 
-    tsmc_return = _g(tsmc, "total_return")
-    tsmc_cagr   = _g(tsmc, "cagr")
-    tsmc_mdd    = _g(tsmc, "max_drawdown")
-    tsmc_sharpe = _g(tsmc, "sharpe_ratio")
-    tsmc_calmar = _g(tsmc, "calmar_ratio")
+    etf_0050_return = _g(etf_0050, "total_return")
+    etf_0050_cagr   = _g(etf_0050, "cagr")
+    etf_0050_mdd    = _g(etf_0050, "max_drawdown")
+    etf_0050_sharpe = _g(etf_0050, "sharpe_ratio")
+    etf_0050_calmar = _g(etf_0050, "calmar_ratio")
 
     print("=" * 70)
     print("策略 vs Benchmark 比較")
     print("=" * 70)
-    print(f"{'指標':<20} {'本策略':>12} {'TAIEX':>12} {'Top30等權':>12} {'2330':>12}")
+    print(f"{'指標':<20} {'本策略':>12} {'TAIEX':>12} {'Top30等權':>12} {'0050 含息':>12}")
     print("-" * 70)
-    print(f"{'總報酬率':<20} {strategy_return:>11.2%} {taiex_return:>11.2%} {top30_return:>11.2%} {tsmc_return:>11.2%}")
-    print(f"{'年化報酬(CAGR)':<20} {strategy_cagr:>11.2%} {taiex_cagr:>11.2%} {top30_cagr:>11.2%} {tsmc_cagr:>11.2%}")
-    print(f"{'最大回撤(MDD)':<20} {strategy_mdd:>11.2%} {taiex_mdd:>11.2%} {top30_mdd:>11.2%} {tsmc_mdd:>11.2%}")
-    print(f"{'Sharpe Ratio':<20} {strategy_sharpe:>11.2f} {taiex_sharpe:>11.2f} {top30_sharpe:>11.2f} {tsmc_sharpe:>11.2f}")
-    print(f"{'Calmar Ratio':<20} {strategy_calmar:>11.2f} {taiex_calmar:>11.2f} {top30_calmar:>11.2f} {tsmc_calmar:>11.2f}")
+    print(f"{'總報酬率':<20} {strategy_return:>11.2%} {taiex_return:>11.2%} {top30_return:>11.2%} {etf_0050_return:>11.2%}")
+    print(f"{'年化報酬(CAGR)':<20} {strategy_cagr:>11.2%} {taiex_cagr:>11.2%} {top30_cagr:>11.2%} {etf_0050_cagr:>11.2%}")
+    print(f"{'最大回撤(MDD)':<20} {strategy_mdd:>11.2%} {taiex_mdd:>11.2%} {top30_mdd:>11.2%} {etf_0050_mdd:>11.2%}")
+    print(f"{'Sharpe Ratio':<20} {strategy_sharpe:>11.2f} {taiex_sharpe:>11.2f} {top30_sharpe:>11.2f} {etf_0050_sharpe:>11.2f}")
+    print(f"{'Calmar Ratio':<20} {strategy_calmar:>11.2f} {taiex_calmar:>11.2f} {top30_calmar:>11.2f} {etf_0050_calmar:>11.2f}")
     print("-" * 70)
     print(f"{'超額報酬 vs TAIEX':<20} {strategy_return - taiex_return:>11.2%}")
     print(f"{'超額報酬 vs Top30':<20} {strategy_return - top30_return:>11.2%}")
@@ -1329,12 +1322,17 @@ def run_backtest_mode(
     else:
         print_presentation_process_header()
 
-    stock_list, symbols = build_shared_common_stock_pool(
-        base_config=config,
-        top_n=top_n,
-        target_symbol=target_symbol,
-        quiet=True,
-    )
+    if mode == "single":
+        _, symbols = build_shared_common_stock_pool(
+            base_config=config,
+            top_n=top_n,
+            target_symbol=target_symbol,
+            quiet=True,
+        )
+    else:
+        pool = fetch_backtest_stock_pool(years=config.years, limit=top_n)
+        symbols = pool["symbol"].tolist()
+        print(f"固定回測股票池：{', '.join(symbols)}")
     shared_config = build_shared_common_model_config(config)
     if target_symbol:
         shared_config = replace(shared_config, stock_no=target_symbol)
@@ -1813,9 +1811,9 @@ def run_backtest_mode(
 
             print("=" * 70)
 
-        # ── 股票適用性過濾：只讓通過篩選的股票進入 Portfolio 回測 ─────────────
+        # 股票池在行情起點固定。保留舊篩選流程供對照實驗使用。
         print()
-        use_symbol_filter = bool(getattr(config, "use_symbol_eligibility_filter", True))
+        use_symbol_filter = config.use_symbol_eligibility_filter
         eligibility_cutoff_date = None
         if use_symbol_filter:
             try:
@@ -1828,9 +1826,11 @@ def run_backtest_mode(
             if bool(getattr(config, "exclude_eligibility_window_from_official_backtest", True)):
                 eligibility_cutoff_date = _symbol_eligibility_cutoff_date(oos_df, config)
         else:
-            print("股票適用性過濾：已停用，Portfolio 使用全部 Top N 股票。")
-            passed_symbols, excluded_symbols, exclusion_reasons = list(bt_symbols), [], {}
+            print("正式投組納入固定股票池的全部有效樣本外訊號。")
             portfolio_symbols = list(bt_symbols)
+            missing_symbols = sorted(set(symbols) - set(bt_symbols))
+            if missing_symbols:
+                print(f"WARNING: 固定股票池中沒有有效樣本外訊號的股票：{', '.join(missing_symbols)}")
 
         # ── Portfolio 層級回測（真實資金限制，跨股票共用資金池）───────────────
         # 注意：被適用性過濾排除的股票仍保留在上方逐股回測診斷／績效表中，
@@ -1861,14 +1861,14 @@ def run_backtest_mode(
                 all_stock_signals=all_stock_signals,
                 config=config,
                 market_df=taiex_index_df,
-                expected_symbols=bt_symbols,
+                expected_symbols=symbols,
                 investor_mode=investor_mode,
             )
         except Exception as exc:
             print(f"Portfolio 層級回測失敗：{exc}")
             pf_equity_curve, pf_trade_log, pf_metrics = pd.DataFrame(), pd.DataFrame(), {}
 
-        # ── Benchmark 比較（TAIEX 買進持有 / Top N 等權買進持有 / 2330 買進持有）──
+        # ── Benchmark 比較（TAIEX 買進持有 / Top N 等權買進持有 / 0050 買進持有）──
         benchmark_metrics: dict = {}
         if not pf_equity_curve.empty:
             try:
@@ -1877,7 +1877,6 @@ def run_backtest_mode(
                     all_stock_signals=all_stock_signals,
                     target_dates=pf_equity_curve["date"],
                     initial_capital=config.backtest_initial_capital,
-                    tsmc_symbol="2330",
                 )
             except Exception as exc:
                 print(f"Benchmark 計算失敗：{exc}")
@@ -1912,7 +1911,7 @@ def run_backtest_mode(
                     all_stock_signals=all_stock_signals,
                     base_config=config,
                     market_df=taiex_index_df,
-                    expected_symbols=bt_symbols,
+                    expected_symbols=symbols,
                 )
             except Exception as exc:
                 print(f"Portfolio profile experiments 失敗：{exc}")

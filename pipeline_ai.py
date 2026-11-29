@@ -30,6 +30,7 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from pipeline_entry_rules import ENTRY_FINAL_SCORE_MIN
 from typing import Any, Optional
 
 import requests
@@ -243,7 +244,7 @@ def _summary_get(summary, keys, default=None):
     return default
 
 
-HARD_RULES = {"stop_min": 0.012, "stop_max": 0.08, "rr_min": 1.5, "score_min": 0.55}
+HARD_RULES = {"stop_min": 0.012, "stop_max": 0.08, "rr_min": 1.5, "score_min": ENTRY_FINAL_SCORE_MIN}
 
 
 def hard_conditions(row) -> list[dict]:
@@ -262,10 +263,10 @@ def hard_conditions(row) -> list[dict]:
     out.append({"name": "R/R ≥ 1.5", "pass": None if rr is None else rr >= HARD_RULES["rr_min"], "detail": f"第一止盈 R/R {_sc(rr)}"})
     fs = _num(row.get("final_decision_score"))
     ov = bool(row.get("entry_plan_override", False))
-    # 與回測引擎、報告「五之二」一致：分數 ≥ 0.55，或回測支撐進場計畫成立（entry_plan_override），即滿足分數門檻
+    # 與回測引擎、報告「五之二」一致：分數達門檻，或回測支撐進場計畫成立（entry_plan_override），即滿足分數門檻
     ok = None if fs is None else (fs >= HARD_RULES["score_min"] or ov)
-    detail = f"最終決策分數 {_sc(fs)}" + ("，未達 0.55 但回測支撐進場計畫成立" if ov and fs is not None and fs < HARD_RULES["score_min"] else "")
-    out.append({"name": "分數門檻（≥ 0.55 或回測進場計畫）", "pass": ok, "detail": detail})
+    detail = f"最終決策分數 {_sc(fs)}" + (f"，未達 {ENTRY_FINAL_SCORE_MIN:.2f} 但回測支撐進場計畫成立" if ov and fs is not None and fs < HARD_RULES["score_min"] else "")
+    out.append({"name": f"分數門檻（≥ {ENTRY_FINAL_SCORE_MIN:.2f} 或回測進場計畫）", "pass": ok, "detail": detail})
     return out
 
 
@@ -402,7 +403,7 @@ def score_facts_text(b: dict) -> list[str]:
     fin, gap = b["final"], b["gap"]
     if fin is not None:
         where = f"還差 {gap:.2f}" if gap > 0 else f"高出 {-gap:.2f}"
-        out.append(f"最終決策分數 {fin:.2f} 分（滿分 1 分），距離進場門檻 0.55 {where}")
+        out.append(f"最終決策分數 {fin:.2f} 分（滿分 1 分），距離進場門檻 {ENTRY_FINAL_SCORE_MIN:.2f} {where}")
     for c in b["components"]:
         if c["value"] is not None:
             if c["weight"] > 0:
@@ -421,10 +422,10 @@ def score_facts_text(b: dict) -> list[str]:
             chain += f"；與各項都在平均水準 0.50 相比，拉低分數最多的是{b['drag']}"
         out.append(chain)
     if b["override"] and fin is not None and fin < b["threshold"]:
-        out.append(f"回測支撐進場計畫成立：最終分數 {fin:.2f} 雖未達 0.55，但依回測引擎規則，分數門檻改由此計畫滿足；"
+        out.append(f"回測支撐進場計畫成立：最終分數 {fin:.2f} 雖未達 {ENTRY_FINAL_SCORE_MIN:.2f}，但依回測引擎規則，分數門檻改由此計畫滿足；"
                    f"系統不追目前價格，價格回到支撐進場區間且符合進場條件時才會進場")
     elif b["ceiling"]:
-        out.append(f"關鍵：只要{b['ceiling']['cond']}，最終分數最高只有 {b['ceiling']['cap']:.2f}，到不了 0.55 門檻；"
+        out.append(f"關鍵：只要{b['ceiling']['cond']}，最終分數最高只有 {b['ceiling']['cap']:.2f}，到不了 {ENTRY_FINAL_SCORE_MIN:.2f} 門檻；"
                    f"這個條件解除前，其他分數再高也無法以分數進場")
     out.append("安全分數與報酬分數是模型對「在股票池中排第幾」的預估，不是上漲機率，也不是預估漲跌幅")
     return out
@@ -436,7 +437,7 @@ def render_score_panel(ctx: dict) -> list[str]:
     if not b or b["final"] is None:
         return []
     fin, th, gap = b["final"], b["threshold"], b["gap"]
-    lines = ["【分數怎麼看】（每項 0～1 分；0.50 ≈ 股票池平均水準；進場需最終分數 ≥ 0.55，或「回測支撐進場計畫」成立）"]
+    lines = [f"【分數怎麼看】（每項 0～1 分；0.50 ≈ 股票池平均水準；進場需最終分數 ≥ {ENTRY_FINAL_SCORE_MIN:.2f}，或「回測支撐進場計畫」成立）"]
     status = f"離門檻還差 {gap:.2f}" if gap > 0 else f"已超過門檻 {-gap:.2f}"
     if gap > 0 and b["override"]:
         status += "，但回測支撐進場計畫成立"
@@ -461,7 +462,7 @@ def render_score_panel(ctx: dict) -> list[str]:
     else:
         lines.append(f"  （最終分數另經系統風控調整，上列為各項分數的加權貢獻，合計 {b['raw']:.2f}）")
     if gap > 0 and b["override"]:
-        lines.append("  ⚠ 關鍵：分數未達 0.55，系統改走「回測支撐進場計畫」——不追目前價格，"
+        lines.append(f"  ⚠ 關鍵：分數未達 {ENTRY_FINAL_SCORE_MIN:.2f}，系統改走「回測支撐進場計畫」——不追目前價格，"
                      "等價格回到支撐進場區間、且符合量能等進場條件時才進場。")
         if b["ceiling"]:
             lines.append(f"  　（若沒有這個計畫：只要{b['ceiling']['cond']}，最終分數最高只有 {b['ceiling']['cap']:.2f}，無法以分數進場）")
@@ -492,7 +493,7 @@ def build_facts(row, summary=None, symbol: str = "", stock_name: str = "") -> di
 
     # 決策
     add("決策", f"系統最終決策標籤為「{label}」，決策動作為「{action}」")
-    add("決策", f"最終決策分數 {_sc(row.get('final_decision_score'))}（公式 {formula_zh()}；進場門檻 0.55）")
+    add("決策", f"最終決策分數 {_sc(row.get('final_decision_score'))}（公式 {formula_zh()}；進場門檻 {ENTRY_FINAL_SCORE_MIN:.2f}）")
     add("決策", f"安全分數 {_sc(row.get('safety_score'))}、報酬機會分數 {_sc(row.get('return_score'))}、第一層模型綜合分數 {_sc(row.get('combined_decision_score'))}")
     add("決策", f"交易否決：{'是' if veto else '否'}" + (f"，原因：{_txt(row.get('trade_veto_reason_zh') or row.get('trade_veto_reason'))}" if veto else ""))
     add("決策", f"建議倉位 {_pct(pos_pct)}（{_txt(row.get('position_sizing_label'))}）")
@@ -570,16 +571,16 @@ def template_report(ctx: dict) -> dict:
 
     sc_ids = groups.get("分數解讀", [])
     b = ctx.get("score") or {}
-    score_sentence = f"最終決策分數與 0.55 門檻的比較見（{f_score}）。"
+    score_sentence = f"最終決策分數與 {ENTRY_FINAL_SCORE_MIN:.2f} 門檻的比較見（{f_score}）。"
     if sc_ids and b.get("final") is not None:
         fin, gap = b["final"], b["gap"]
         chain_id = next((f["id"] for f in ctx["facts"] if f["group"] == "分數解讀" and "項加權合計" in f["text"][:6]), None)
         key_id = next((f["id"] for f in ctx["facts"] if f["group"] == "分數解讀" and f["text"].startswith("關鍵：")), None)
         ov_id = next((f["id"] for f in ctx["facts"] if f["group"] == "分數解讀" and f["text"].startswith("回測支撐進場計畫成立")), None)
         if gap > 0:
-            score_sentence = f"最終決策分數 {fin:.2f}，距離 0.55 的進場門檻還差 {gap:.2f}（{sc_ids[0]}）。"
+            score_sentence = f"最終決策分數 {fin:.2f}，距離 {ENTRY_FINAL_SCORE_MIN:.2f} 的進場門檻還差 {gap:.2f}（{sc_ids[0]}）。"
         else:
-            score_sentence = f"最終決策分數 {fin:.2f}，已達 0.55 的進場門檻（{sc_ids[0]}）。"
+            score_sentence = f"最終決策分數 {fin:.2f}，已達 {ENTRY_FINAL_SCORE_MIN:.2f} 的進場門檻（{sc_ids[0]}）。"
         if ov_id and gap > 0:
             score_sentence += f"不過回測支撐進場計畫成立，系統不追目前價格，改為等待價格回到支撐區再進場（{ov_id}）。"
         elif key_id and gap > 0:
@@ -624,7 +625,7 @@ def template_report(ctx: dict) -> dict:
         "支撐進場路徑": f"價格出現有效支撐、形成支撐進場路徑（{g('價位', 0, '價格')}）。",
         "停損距離 1.2%～8%": f"進場停損距離回到 1.2%～8% 的合理區間（{plan[-1] if plan else g('風險報酬', 0)}）。",
         "R/R ≥ 1.5": f"價格回到支撐進場區間，使第一止盈的風險報酬比達到 1.5 以上（{plan[0] if plan else g('風險報酬', 0)}）。",
-        "分數門檻（≥ 0.55 或回測進場計畫）": f"最終決策分數回升到 0.55 以上，或出現回測支撐進場計畫（{f_score}）。",
+        f"分數門檻（≥ {ENTRY_FINAL_SCORE_MIN:.2f} 或回測進場計畫）": f"最終決策分數回升到 {ENTRY_FINAL_SCORE_MIN:.2f} 以上，或出現回測支撐進場計畫（{f_score}）。",
     }
     watch = [trig_map[n] for n in failed if n in trig_map][:3] or [
         f"若停損被觸發或風險警示升高，系統會重新評估（{g('風險報酬', 0)}）。"]
@@ -645,7 +646,7 @@ NEGATIONS = ("不是", "並非", "不代表", "並不", "不會", "沒有", "非
 NUM_RE = re.compile(r"(?<![A-Za-z\d.])(\d{1,6}(?:\.\d{1,4})?)\s*(%?)")
 REF_RE = re.compile(r"F\d{1,3}")
 SECTION_KEYS = ("headline", "decision_logic", "supporting_signals", "opposing_signals", "watch_triggers", "model_caveat")
-ALWAYS_OK_NUMBERS = {0, 1, 2, 3, 4, 5, 10, 20, 60, 14, 24, 26, 0.55, 1.5, 1.2, 8, 0.7, 0.4, 0.3, 0.2, 0.25, 30, 50}
+ALWAYS_OK_NUMBERS = {0, 1, 2, 3, 4, 5, 10, 20, 60, 14, 24, 26, ENTRY_FINAL_SCORE_MIN, 1.5, 1.2, 8, 0.7, 0.4, 0.3, 0.2, 0.25, 30, 50}
 
 
 def _affirmed(text: str, word: str, window: int = 8) -> bool:
