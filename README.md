@@ -1,7 +1,7 @@
 # 台股量化交易決策支援系統
 
 > 以台股上市股票為對象的日頻決策支援研究管線：先讓數字可信，再討論策略是否有效。
-> **作品展示頁：** <分享作品集頁面後貼上連結>
+> **作品展示頁：** https://claude.ai/artifact/XHbAuN7zkXLGXRAYMuXyuV
 
 *English summary:* A daily decision-support pipeline for Taiwan-listed stocks with four layers: an ML cross-sectional ranker (ExtraTrees, purged expanding walk-forward), a rule-based technical score, a trade-plan layer (support/resistance/ATR stops and targets, risk–reward veto), and a read-only LLM explanation layer (Claude) audited by a rule-based critic. Fully reproducible offline from a fixed stock pool and as-of date. Findings: fixing three measurement issues cut the backtest from 211% to 110% (Sharpe 3.20 → 2.14); the downside-risk model is strong (IC 0.29, t 8.3) while the return model has no predictive power; against a 10,000-draw block bootstrap the strategy does not beat TAIEX buy-and-hold on return, but its max drawdown is −6.2% vs −26.7%.
 
